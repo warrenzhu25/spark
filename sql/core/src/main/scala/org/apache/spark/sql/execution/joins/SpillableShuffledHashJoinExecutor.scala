@@ -1,0 +1,863 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.spark.sql.execution.joins
+
+import java.io.{BufferedInputStream, Closeable, File, FileInputStream}
+import java.util.BitSet
+import java.util.concurrent.TimeUnit.NANOSECONDS
+
+import scala.collection.mutable.{ArrayBuffer, HashSet}
+import scala.util.control.NonFatal
+
+import org.apache.spark.{SparkEnv, TaskContext}
+import org.apache.spark.executor.ShuffleWriteMetrics
+import org.apache.spark.sql.catalyst.InternalRow
+import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, BoundReference, Expression, GenericInternalRow, JoinedRow, NullsFirst, Predicate, RowOrdering, SortOrder, SortPrefix, UnsafeProjection, UnsafeRow}
+import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
+import org.apache.spark.sql.catalyst.plans._
+import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.execution.{ExternalAppendOnlyUnsafeRowArray, SortPrefixUtils, UnsafeExternalRowSorter, UnsafeRowSerializer}
+import org.apache.spark.sql.execution.metric.SQLMetric
+import org.apache.spark.sql.types.{DataType, StructType}
+import org.apache.spark.storage.{DiskBlockObjectWriter, TempLocalBlockId}
+import org.apache.spark.unsafe.hash.Murmur3_x86_32
+import org.apache.spark.unsafe.map.BytesToBytesMap
+
+/**
+ * Grace Hash Join spill executor for [[ShuffledHashJoinExec]] with automatic external
+ * SortMergeJoin fallback for heavily skewed buckets.
+ *
+ * Execution flow per partition:
+ *  1. In-memory fast path: inserts build rows directly into a [[BytesToBytesMap]]. If the entire
+ *     build side fits without exceeding execution memory (or `memoryThreshold`), wraps the map in
+ *     an [[UnsafeHashedRelation]] and runs the standard probe path with zero disk I/O.
+ *  2. Grace Hash Join spill (`depth < maxDepth`): when page allocation fails or `memoryThreshold`
+ *     is reached, drains all already-inserted build rows from the map, frees 100% of map memory,
+ *     and fans out build + probe rows into `numPartitions` disk buckets using a depth-specific
+ *     Murmur3 hash seed. Each bucket is then replayed independently and deleted immediately.
+ *  3. Extreme skew fallback (`depth >= maxDepth`): sorts the skewed bucket's build and probe rows
+ *     via [[UnsafeExternalRowSorter]] and runs a streaming external sort-merge join so a single
+ *     hot key can never OOM or loop infinitely.
+ */
+private[joins] class SpillableShuffledHashJoinExecutor(
+    joinType: JoinType,
+    buildSide: BuildSide,
+    buildBoundKeys: Seq[Expression],
+    streamBoundKeys: Seq[Expression],
+    buildOutput: Seq[Attribute],
+    streamedOutput: Seq[Attribute],
+    output: Seq[Attribute],
+    condition: Option[Expression],
+    allowsNullKey: Boolean,
+    ignoresDuplicatedKey: Boolean,
+    numPartitions: Int,
+    maxDepth: Int,
+    memoryThreshold: Long,
+    smjInMemoryThreshold: Int,
+    smjSpillThreshold: Int,
+    buildTime: SQLMetric,
+    buildDataSize: SQLMetric,
+    numOutputRows: SQLMetric,
+    spillSize: SQLMetric,
+    spilledBuckets: SQLMetric,
+    smjFallbackBuckets: SQLMetric,
+    inMemoryJoinFn: (Iterator[InternalRow], HashedRelation) => Iterator[InternalRow]) {
+
+  private val WRITE_BUFFER_SIZE: Int = 32 * 1024
+  private val BASE_SEED: Int = 0x517cc1b7
+
+  private val buildSchema: StructType = DataTypeUtils.fromAttributes(buildOutput)
+  private val streamSchema: StructType = DataTypeUtils.fromAttributes(streamedOutput)
+  private val buildNumFields: Int = buildOutput.length
+  private val streamNumFields: Int = streamedOutput.length
+  private val keyTypes: Seq[DataType] = buildBoundKeys.map(_.dataType)
+  private val keysOrderable: Boolean = keyTypes.forall(RowOrdering.isOrderable)
+
+  private val probeSideIsOuter: Boolean = joinType match {
+    case FullOuter => true
+    case LeftOuter if buildSide == BuildRight => true
+    case RightOuter if buildSide == BuildLeft => true
+    case _ => false
+  }
+
+  private val probeSideNeedsNullKeyRows: Boolean = joinType match {
+    case LeftAnti | ExistenceJoin(_) => true
+    case _ => probeSideIsOuter
+  }
+
+  private lazy val boundCondition: InternalRow => Boolean = condition match {
+    case Some(cond) =>
+      val leftOutput = if (buildSide == BuildLeft) buildOutput else streamedOutput
+      val rightOutput = if (buildSide == BuildLeft) streamedOutput else buildOutput
+      Predicate.create(cond, leftOutput ++ rightOutput).eval _
+    case None => (_: InternalRow) => true
+  }
+
+  private val trackedTempFiles = new ArrayBuffer[File]()
+  private val openStreams = new HashSet[Closeable]()
+  private val openRelations = new HashSet[HashedRelation]()
+  private val openSorters = new HashSet[UnsafeExternalRowSorter]()
+
+  def execute(
+      streamIter: Iterator[InternalRow],
+      buildIter: Iterator[InternalRow]): Iterator[InternalRow] = {
+    val tc = TaskContext.get()
+    if (tc != null) {
+      tc.addTaskCompletionListener[Unit](_ => cleanupAllResources())
+    }
+    executeRecursive(streamIter, buildIter, depth = 0)
+  }
+
+  private def cleanupAllResources(): Unit = {
+    openRelations.foreach { r =>
+      try {
+        r.close()
+      } catch {
+        case NonFatal(_) => // best-effort close on task completion
+      }
+    }
+    openRelations.clear()
+    openSorters.foreach { s =>
+      try {
+        s.cleanupResources()
+      } catch {
+        case NonFatal(_) =>
+      }
+    }
+    openSorters.clear()
+    openStreams.foreach { s =>
+      try {
+        s.close()
+      } catch {
+        case NonFatal(_) =>
+      }
+    }
+    openStreams.clear()
+    trackedTempFiles.foreach(deleteFile)
+    trackedTempFiles.clear()
+  }
+
+  private def deleteFile(file: File): Unit = {
+    if (file != null && file.exists()) {
+      file.delete()
+    }
+  }
+
+  private def withOnExhausted[T](iter: Iterator[T])(onClose: () => Unit): Iterator[T] =
+    new Iterator[T] {
+      private var closed = false
+      private def closeOnce(): Unit = {
+        if (!closed) {
+          closed = true
+          onClose()
+        }
+      }
+      override def hasNext: Boolean = {
+        val more = iter.hasNext
+        if (!more) closeOnce()
+        more
+      }
+      // Do not look ahead with iter.hasNext here: the caller may still be reading a reused
+      // UnsafeRow buffer or memory backed by the resource closed in onClose().
+      override def next(): T = iter.next()
+    }
+
+  private def combineRaw(
+      joinRow: JoinedRow,
+      bRow: InternalRow,
+      sRow: InternalRow): InternalRow = buildSide match {
+    case BuildLeft => joinRow(bRow, sRow)
+    case BuildRight => joinRow(sRow, bRow)
+  }
+
+  private def bucketFor(key: UnsafeRow, depth: Int): Int = {
+    val seed = BASE_SEED + depth * 0x9e3779b9
+    val hash = Murmur3_x86_32.hashUnsafeBytes2(
+      key.getBaseObject, key.getBaseOffset, key.getSizeInBytes, seed)
+    (hash & 0x7fffffff) % numPartitions
+  }
+
+  private def toUnsafeRow(row: InternalRow, proj: UnsafeProjection): UnsafeRow = row match {
+    case u: UnsafeRow => u
+    case other => proj(other)
+  }
+
+  private def drainBuildRows(
+      binaryMap: BytesToBytesMap,
+      pendingBuildRow: UnsafeRow,
+      buildIter: Iterator[InternalRow],
+      buildToUnsafe: UnsafeProjection)(consume: UnsafeRow => Unit): Unit = {
+    try {
+      val valRow = new UnsafeRow(buildNumFields)
+      val mapIter = binaryMap.iterator()
+      while (mapIter.hasNext) {
+        val loc = mapIter.next()
+        valRow.pointTo(loc.getValueBase, loc.getValueOffset, loc.getValueLength)
+        consume(valRow)
+      }
+    } finally {
+      binaryMap.free()
+    }
+    if (pendingBuildRow != null) {
+      consume(pendingBuildRow)
+    }
+    while (buildIter.hasNext) {
+      consume(toUnsafeRow(buildIter.next(), buildToUnsafe))
+    }
+  }
+
+  private def executeRecursive(
+      streamIter: Iterator[InternalRow],
+      buildIter: Iterator[InternalRow],
+      depth: Int): Iterator[InternalRow] = {
+    val startNs = System.nanoTime()
+    val tc = TaskContext.get()
+    val taskMemoryManager = tc.taskMemoryManager()
+    val pageSizeBytes = SparkEnv.get.memoryManager.pageSizeBytes
+    val initialPageBytes =
+      if (memoryThreshold > 0) {
+        val half = math.max(4096L, memoryThreshold / 2)
+        math.min(UnsafeHashedRelation.INITIAL_PAGE_SIZE_BYTES, half)
+      } else {
+        UnsafeHashedRelation.INITIAL_PAGE_SIZE_BYTES
+      }
+
+    val binaryMap = new BytesToBytesMap(
+      taskMemoryManager,
+      1024,
+      pageSizeBytes,
+      initialPageBytes)
+
+    val buildToUnsafe = UnsafeProjection.create(buildSchema)
+    val buildKeyGen = UnsafeProjection.create(buildBoundKeys)
+    var spilled = false
+    var pendingBuildRow: UnsafeRow = null
+
+    try {
+      while (buildIter.hasNext && !spilled) {
+        val unsafeRow = toUnsafeRow(buildIter.next(), buildToUnsafe)
+        val key = buildKeyGen(unsafeRow)
+        if (!key.anyNull || allowsNullKey) {
+          val loc = binaryMap.lookup(key.getBaseObject, key.getBaseOffset, key.getSizeInBytes)
+          if (!(ignoresDuplicatedKey && loc.isDefined)) {
+            val overThreshold =
+              memoryThreshold > 0 && binaryMap.getTotalMemoryConsumption >= memoryThreshold
+            val inserted = !overThreshold && loc.append(
+              key.getBaseObject, key.getBaseOffset, key.getSizeInBytes,
+              unsafeRow.getBaseObject, unsafeRow.getBaseOffset, unsafeRow.getSizeInBytes)
+            if (!inserted) {
+              pendingBuildRow = unsafeRow.copy()
+              spilled = true
+            }
+          }
+        }
+      }
+    } catch {
+      case t: Throwable =>
+        binaryMap.free()
+        throw t
+    }
+
+    buildTime += NANOSECONDS.toMillis(System.nanoTime() - startNs)
+    if (!spilled) {
+      buildDataSize += binaryMap.getTotalMemoryConsumption
+      val hashed: HashedRelation =
+        if (binaryMap.numValues() == 0 && !allowsNullKey) {
+          binaryMap.free()
+          EmptyHashedRelation
+        } else {
+          val rel = new UnsafeHashedRelation(buildBoundKeys.size, buildNumFields, binaryMap)
+          openRelations += rel
+          rel
+        }
+      return withOnExhausted(inMemoryJoinFn(streamIter, hashed)) { () =>
+        openRelations -= hashed
+        hashed.close()
+      }
+    }
+
+    // Spill triggered! Either recurse via Grace Hash Join or fall back to external SMJ.
+    if (depth >= maxDepth) {
+      if (!keysOrderable) {
+        binaryMap.free()
+        throw new IllegalStateException(
+          "ShuffledHashJoin spill exceeded maxDepth for non-orderable join keys " +
+            s"(${keyTypes.mkString(", ")}), which cannot fall back to external SortMergeJoin.")
+      }
+      smjFallbackBuckets += 1
+      return executeExternalSmjFallback(binaryMap, pendingBuildRow, buildIter, streamIter)
+    }
+
+    spilledBuckets += 1
+    executeGraceSpill(binaryMap, pendingBuildRow, buildIter, streamIter, depth)
+  }
+
+  private def openBucketWriter(numFields: Int): BucketWriter = {
+    val blockManager = SparkEnv.get.blockManager
+    val (blockId, file) = blockManager.diskBlockManager.createTempLocalBlock()
+    trackedTempFiles += file
+    val serializer = new UnsafeRowSerializer(numFields).newInstance()
+    val writeMetrics = new ShuffleWriteMetrics()
+    val writer = blockManager.getDiskWriter(
+      blockId, file, serializer, WRITE_BUFFER_SIZE, writeMetrics)
+    new BucketWriter(blockId, file, writer, writeMetrics)
+  }
+
+  private def readBucket(bucket: SpillBucket, numFields: Int): Iterator[UnsafeRow] = {
+    if (bucket == null || bucket.rowCount == 0 || !bucket.file.exists()) {
+      return Iterator.empty
+    }
+    val blockManager = SparkEnv.get.blockManager
+    val serializer = new UnsafeRowSerializer(numFields).newInstance()
+    val rawStream = new BufferedInputStream(new FileInputStream(bucket.file), WRITE_BUFFER_SIZE)
+    val wrapped = blockManager.serializerManager.wrapStream(bucket.blockId, rawStream)
+    val deserStream = serializer.deserializeStream(wrapped)
+    openStreams += deserStream
+    val rowIter = deserStream.asKeyValueIterator.map(_._2.asInstanceOf[UnsafeRow])
+    withOnExhausted(rowIter) { () =>
+      openStreams -= deserStream
+      try {
+        deserStream.close()
+      } finally {
+        deleteFile(bucket.file)
+      }
+    }
+  }
+
+  private def finishWriters(
+      writers: Array[BucketWriter],
+      nullWriter: BucketWriter): (Array[SpillBucket], SpillBucket) = {
+    val buckets = writers.map(w => if (w == null) null else finishBucket(w))
+    val nullBucket = if (nullWriter == null) null else finishBucket(nullWriter)
+    (buckets, nullBucket)
+  }
+
+  private def revertWriters(writers: Array[BucketWriter], nullWriter: BucketWriter): Unit = {
+    writers.foreach(w => if (w != null) w.revertQuietly())
+    if (nullWriter != null) nullWriter.revertQuietly()
+  }
+
+  private def executeGraceSpill(
+      binaryMap: BytesToBytesMap,
+      pendingBuildRow: UnsafeRow,
+      buildIter: Iterator[InternalRow],
+      streamIter: Iterator[InternalRow],
+      depth: Int): Iterator[InternalRow] = {
+    val buildToUnsafe = UnsafeProjection.create(buildSchema)
+    val streamToUnsafe = UnsafeProjection.create(streamSchema)
+    val buildKeyGen = UnsafeProjection.create(buildBoundKeys)
+    val streamKeyGen = UnsafeProjection.create(streamBoundKeys)
+
+    val buildWriters = new Array[BucketWriter](numPartitions)
+    var nullBuildWriter: BucketWriter = null
+    val (buildBuckets, nullBuildBucket) = try {
+      val mapBytes = binaryMap.getTotalMemoryConsumption
+      drainBuildRows(binaryMap, pendingBuildRow, buildIter, buildToUnsafe) { row =>
+        val key = buildKeyGen(row)
+        if (key.anyNull) {
+          if (allowsNullKey) {
+            if (nullBuildWriter == null) nullBuildWriter = openBucketWriter(buildNumFields)
+            nullBuildWriter.write(row)
+          }
+        } else {
+          val b = bucketFor(key, depth)
+          if (buildWriters(b) == null) buildWriters(b) = openBucketWriter(buildNumFields)
+          buildWriters(b).write(row)
+        }
+      }
+      val tc = TaskContext.get()
+      if (tc != null) {
+        tc.taskMetrics().incMemoryBytesSpilled(mapBytes)
+      }
+      finishWriters(buildWriters, nullBuildWriter)
+    } catch {
+      case t: Throwable =>
+        revertWriters(buildWriters, nullBuildWriter)
+        throw t
+    }
+
+    val probeWriters = new Array[BucketWriter](numPartitions)
+    var nullProbeWriter: BucketWriter = null
+    val (probeBuckets, nullProbeBucket) = try {
+      while (streamIter.hasNext) {
+        val row = toUnsafeRow(streamIter.next(), streamToUnsafe)
+        val key = streamKeyGen(row)
+        if (key.anyNull) {
+          if (probeSideNeedsNullKeyRows) {
+            if (nullProbeWriter == null) nullProbeWriter = openBucketWriter(streamNumFields)
+            nullProbeWriter.write(row)
+          }
+        } else {
+          val b = bucketFor(key, depth)
+          if (probeWriters(b) == null) probeWriters(b) = openBucketWriter(streamNumFields)
+          probeWriters(b).write(row)
+        }
+      }
+      finishWriters(probeWriters, nullProbeWriter)
+    } catch {
+      case t: Throwable =>
+        revertWriters(probeWriters, nullProbeWriter)
+        throw t
+    }
+
+    val nullBuildIter =
+      if (nullBuildBucket != null) {
+        Iterator.single(()).flatMap(_ =>
+          emitUnmatchedBuildRows(readBucket(nullBuildBucket, buildNumFields)))
+      } else {
+        Iterator.empty
+      }
+    val nullProbeIter =
+      if (nullProbeBucket != null) {
+        Iterator.single(()).flatMap(_ =>
+          emitUnmatchedProbeRows(readBucket(nullProbeBucket, streamNumFields)))
+      } else {
+        Iterator.empty
+      }
+
+    val bucketIters = (0 until numPartitions).iterator.flatMap { b =>
+      val bBucket = buildBuckets(b)
+      val pBucket = probeBuckets(b)
+      val bEmpty = bBucket == null || bBucket.rowCount == 0
+      val pEmpty = pBucket == null || pBucket.rowCount == 0
+      if (bEmpty && pEmpty) {
+        Iterator.empty
+      } else if (bEmpty) {
+        if (probeSideNeedsNullKeyRows) {
+          emitUnmatchedProbeRows(readBucket(pBucket, streamNumFields))
+        } else {
+          deleteFile(pBucket.file)
+          Iterator.empty
+        }
+      } else if (pEmpty) {
+        if (allowsNullKey) {
+          emitUnmatchedBuildRows(readBucket(bBucket, buildNumFields))
+        } else {
+          deleteFile(bBucket.file)
+          Iterator.empty
+        }
+      } else {
+        executeRecursive(
+          readBucket(pBucket, streamNumFields),
+          readBucket(bBucket, buildNumFields),
+          depth + 1)
+      }
+    }
+
+    nullBuildIter ++ nullProbeIter ++ bucketIters
+  }
+
+  private def finishBucket(w: BucketWriter): SpillBucket = {
+    val bucket = w.finish()
+    spillSize += bucket.bytesWritten
+    val tc = TaskContext.get()
+    if (tc != null) {
+      tc.taskMetrics().incDiskBytesSpilled(bucket.bytesWritten)
+    }
+    bucket
+  }
+
+  private def emitUnmatchedBuildRows(rows: Iterator[UnsafeRow]): Iterator[InternalRow] = {
+    val joinRow = new JoinedRow
+    val streamNullRow = new GenericInternalRow(streamNumFields)
+    val resultProj = UnsafeProjection.create(output, output)
+    rows.map { bRow =>
+      numOutputRows += 1
+      resultProj(combineRaw(joinRow, bRow, streamNullRow))
+    }
+  }
+
+  private def emitUnmatchedProbeRows(rows: Iterator[UnsafeRow]): Iterator[InternalRow] = {
+    val joinRow = new JoinedRow
+    val buildNullRow = new GenericInternalRow(buildNumFields)
+    val falseRow = new GenericInternalRow(Array[Any](false))
+    val resultProj = UnsafeProjection.create(output, output)
+    joinType match {
+      case LeftAnti =>
+        rows.map { pRow =>
+          numOutputRows += 1
+          resultProj(pRow)
+        }
+      case ExistenceJoin(_) =>
+        rows.map { pRow =>
+          numOutputRows += 1
+          resultProj(joinRow(pRow, falseRow))
+        }
+      case _ =>
+        rows.map { pRow =>
+          numOutputRows += 1
+          resultProj(combineRaw(joinRow, buildNullRow, pRow))
+        }
+    }
+  }
+
+  /**
+   * External Sort-Merge Join fallback for heavily skewed buckets that still cannot fit in memory
+   * at `depth >= maxDepth`. Uses [[UnsafeExternalRowSorter]] so memory stays strictly bounded.
+   */
+  private def executeExternalSmjFallback(
+      binaryMap: BytesToBytesMap,
+      pendingBuildRow: UnsafeRow,
+      buildIter: Iterator[InternalRow],
+      streamIter: Iterator[InternalRow]): Iterator[InternalRow] = {
+    val buildToUnsafe = UnsafeProjection.create(buildSchema)
+    val streamToUnsafe = UnsafeProjection.create(streamSchema)
+
+    // Drain and free binaryMap to a temp disk bucket BEFORE constructing external sorters so
+    // the sorters do not OOM while binaryMap still holds execution memory.
+    val spillWriter = openBucketWriter(buildNumFields)
+    val spilledBuildBucket = try {
+      val mapBytes = binaryMap.getTotalMemoryConsumption
+      drainBuildRows(binaryMap, pendingBuildRow, buildIter, buildToUnsafe)(spillWriter.write)
+      val tc = TaskContext.get()
+      if (tc != null) {
+        tc.taskMetrics().incMemoryBytesSpilled(mapBytes)
+      }
+      finishBucket(spillWriter)
+    } catch {
+      case t: Throwable =>
+        spillWriter.revertQuietly()
+        throw t
+    }
+
+    val buildSorter = createExternalSorter(buildSchema, buildBoundKeys)
+    openSorters += buildSorter
+    val buildSpillIter = readBucket(spilledBuildBucket, buildNumFields)
+    while (buildSpillIter.hasNext) {
+      buildSorter.insertRow(buildSpillIter.next())
+    }
+    val sortedBuild = buildSorter.sort()
+
+    val streamSorter = createExternalSorter(streamSchema, streamBoundKeys)
+    openSorters += streamSorter
+    while (streamIter.hasNext) {
+      streamSorter.insertRow(toUnsafeRow(streamIter.next(), streamToUnsafe))
+    }
+    val sortedStream = streamSorter.sort()
+
+    val cleanupSorters = () => {
+      openSorters -= buildSorter
+      openSorters -= streamSorter
+      buildSorter.cleanupResources()
+      streamSorter.cleanupResources()
+    }
+
+    val keyOrdering = RowOrdering.create(
+      keyTypes.zipWithIndex.map { case (dt, idx) =>
+        SortOrder(BoundReference(idx, dt, nullable = true), Ascending, NullsFirst, Seq.empty)
+      },
+      Seq.empty)
+
+    mergeSortedIterators(
+      sortedBuild,
+      sortedStream,
+      UnsafeProjection.create(buildBoundKeys),
+      UnsafeProjection.create(streamBoundKeys),
+      keyOrdering,
+      cleanupSorters)
+  }
+
+  private def createExternalSorter(
+      schema: StructType,
+      keys: Seq[Expression]): UnsafeExternalRowSorter = {
+    val sortOrders = keys.map(SortOrder(_, Ascending, NullsFirst, Seq.empty))
+    val ordering = RowOrdering.create(sortOrders, Seq.empty)
+    val prefixComparator = SortPrefixUtils.getPrefixComparator(sortOrders.head)
+    val prefixExpr = SortPrefix(sortOrders.head)
+    val prefixProjection = UnsafeProjection.create(Seq(prefixExpr))
+    val prefixComputer = new UnsafeExternalRowSorter.PrefixComputer {
+      private val result = new UnsafeExternalRowSorter.PrefixComputer.Prefix
+      override def computePrefix(row: InternalRow):
+          UnsafeExternalRowSorter.PrefixComputer.Prefix = {
+        val prefix = prefixProjection.apply(row)
+        result.isNull = prefix.isNullAt(0)
+        result.value = if (result.isNull) prefixExpr.nullValue else prefix.getLong(0)
+        result
+      }
+    }
+    val pageSize = SparkEnv.get.memoryManager.pageSizeBytes
+    UnsafeExternalRowSorter.create(
+      schema, ordering, prefixComparator, prefixComputer, pageSize, false)
+  }
+
+  /**
+   * Streaming sort-merge join over sorted `(buildIter, streamIter)` supporting all join types,
+   * nullable keys, and non-equi conditions. Uses [[ExternalAppendOnlyUnsafeRowArray]] for
+   * buffering build-side key groups and streams output rows one at a time in O(1) heap memory.
+   */
+  private def mergeSortedIterators(
+      sortedBuild: Iterator[InternalRow],
+      sortedStream: Iterator[InternalRow],
+      buildKeyGen: UnsafeProjection,
+      streamKeyGen: UnsafeProjection,
+      keyOrdering: Ordering[InternalRow],
+      onClose: () => Unit): Iterator[InternalRow] = {
+    def nextRow(it: Iterator[InternalRow]): UnsafeRow = {
+      if (it.hasNext) it.next().asInstanceOf[UnsafeRow].copy() else null
+    }
+
+    val joinRow = new JoinedRow
+    val buildNullRow = new GenericInternalRow(buildNumFields)
+    val streamNullRow = new GenericInternalRow(streamNumFields)
+    val trueRow = new GenericInternalRow(Array[Any](true))
+    val falseRow = new GenericInternalRow(Array[Any](false))
+    val resultProj = UnsafeProjection.create(output, output)
+
+    def combine(bRow: InternalRow, sRow: InternalRow): InternalRow = {
+      resultProj(combineRaw(joinRow, bRow, sRow)).copy()
+    }
+
+    def emitProbeOnly(sRow: InternalRow, matched: Boolean): InternalRow = joinType match {
+      case LeftSemi => if (matched) resultProj(sRow).copy() else null
+      case LeftAnti => if (!matched) resultProj(sRow).copy() else null
+      case ExistenceJoin(_) =>
+        resultProj(joinRow(sRow, if (matched) trueRow else falseRow)).copy()
+      case _ =>
+        if (!matched && probeSideIsOuter) combine(buildNullRow, sRow) else null
+    }
+
+    var curBuild: UnsafeRow = nextRow(sortedBuild)
+    var curStream: UnsafeRow = nextRow(sortedStream)
+
+    val buildGroup = new ExternalAppendOnlyUnsafeRowArray(
+      numRowsInMemoryBufferThreshold = smjInMemoryThreshold,
+      sizeInBytesInMemoryBufferThreshold = Long.MaxValue,
+      numRowsSpillThreshold = smjSpillThreshold,
+      sizeInBytesSpillThreshold = Long.MaxValue)
+    val matchedBuildBits = new BitSet()
+
+    // Streaming state for an active matching key group.
+    var activeKey: UnsafeRow = null
+    var activeStreamRow: UnsafeRow = null
+    var activeStreamMatched: Boolean = false
+    var activeBuildIter: Iterator[UnsafeRow] = null
+    var activeBuildIdx: Int = 0
+    var unmatchedBuildIter: Iterator[UnsafeRow] = null
+    var unmatchedBuildIdx: Int = 0
+
+    def consumeUnmatchedBuild(): InternalRow = {
+      val b = curBuild
+      curBuild = nextRow(sortedBuild)
+      if (allowsNullKey) combine(b, streamNullRow) else null
+    }
+
+    def consumeUnmatchedStream(): InternalRow = {
+      val s = curStream
+      curStream = nextRow(sortedStream)
+      emitProbeOnly(s, matched = false)
+    }
+
+    def advance(): InternalRow = {
+      while (true) {
+        // Phase 2: drain unmatched build rows for the finished key group (outer build side).
+        if (unmatchedBuildIter != null) {
+          while (unmatchedBuildIter.hasNext) {
+            val b = unmatchedBuildIter.next()
+            val idx = unmatchedBuildIdx
+            unmatchedBuildIdx += 1
+            if (!matchedBuildBits.get(idx)) {
+              return combine(b, streamNullRow)
+            }
+          }
+          unmatchedBuildIter = null
+          activeKey = null
+          buildGroup.clear()
+          matchedBuildBits.clear()
+        }
+
+        // Phase 1a: continue probing activeStreamRow against buildGroup.
+        if (activeStreamRow != null) {
+          while (activeStreamRow != null && activeBuildIter.hasNext) {
+            val b = activeBuildIter.next()
+            val idx = activeBuildIdx
+            activeBuildIdx += 1
+            val cand = combineRaw(joinRow, b, activeStreamRow)
+            if (boundCondition(cand)) {
+              activeStreamMatched = true
+              if (allowsNullKey) {
+                matchedBuildBits.set(idx)
+              }
+              joinType match {
+                case LeftSemi =>
+                  val s = activeStreamRow
+                  activeStreamRow = null
+                  activeBuildIter = null
+                  return resultProj(s).copy()
+                case LeftAnti =>
+                  activeStreamRow = null
+                  activeBuildIter = null
+                case ExistenceJoin(_) =>
+                  val s = activeStreamRow
+                  activeStreamRow = null
+                  activeBuildIter = null
+                  return resultProj(joinRow(s, trueRow)).copy()
+                case _ =>
+                  return resultProj(cand).copy()
+              }
+            }
+          }
+          if (activeStreamRow != null) {
+            val s = activeStreamRow
+            val matched = activeStreamMatched
+            activeStreamRow = null
+            activeBuildIter = null
+            val out = emitProbeOnly(s, matched = matched)
+            if (out != null) return out
+          }
+        }
+
+        // Phase 1b: fetch next stream row belonging to activeKey, or finish activeKey.
+        if (activeKey != null) {
+          if (curStream != null && {
+            val nextSKey = streamKeyGen(curStream)
+            !nextSKey.anyNull && keyOrdering.compare(activeKey, nextSKey) == 0
+          }) {
+            activeStreamRow = curStream
+            curStream = nextRow(sortedStream)
+            activeStreamMatched = false
+            activeBuildIter = buildGroup.generateIterator()
+            activeBuildIdx = 0
+          } else if (allowsNullKey) {
+            unmatchedBuildIter = buildGroup.generateIterator()
+            unmatchedBuildIdx = 0
+          } else {
+            activeKey = null
+            buildGroup.clear()
+          }
+        } else if (curBuild == null && curStream == null) {
+          return null
+        } else if (curBuild == null) {
+          val out = consumeUnmatchedStream()
+          if (out != null) return out
+        } else if (curStream == null) {
+          if (!allowsNullKey) return null
+          val out = consumeUnmatchedBuild()
+          if (out != null) return out
+        } else {
+          val bKey = buildKeyGen(curBuild).copy()
+          val sKey = streamKeyGen(curStream).copy()
+          if (bKey.anyNull) {
+            val out = consumeUnmatchedBuild()
+            if (out != null) return out
+          } else if (sKey.anyNull) {
+            val out = consumeUnmatchedStream()
+            if (out != null) return out
+          } else {
+            val cmp = keyOrdering.compare(bKey, sKey)
+            if (cmp < 0) {
+              val out = consumeUnmatchedBuild()
+              if (out != null) return out
+            } else if (cmp > 0) {
+              val out = consumeUnmatchedStream()
+              if (out != null) return out
+            } else {
+              buildGroup.clear()
+              matchedBuildBits.clear()
+              while (curBuild != null && {
+                val nextBKey = buildKeyGen(curBuild)
+                !nextBKey.anyNull && keyOrdering.compare(bKey, nextBKey) == 0
+              }) {
+                buildGroup.add(curBuild)
+                curBuild = nextRow(sortedBuild)
+              }
+              activeKey = bKey
+            }
+          }
+        }
+      }
+      null
+    }
+
+    new Iterator[InternalRow] {
+      private var nextOut: InternalRow = _
+      private var hasFetched: Boolean = false
+      private var closed: Boolean = false
+
+      private def closeAll(): Unit = {
+        if (!closed) {
+          closed = true
+          buildGroup.clear()
+          matchedBuildBits.clear()
+          onClose()
+        }
+      }
+
+      override def hasNext: Boolean = {
+        if (!hasFetched) {
+          nextOut = advance()
+          hasFetched = true
+          if (nextOut == null) closeAll()
+        }
+        nextOut != null
+      }
+
+      override def next(): InternalRow = {
+        if (!hasNext) throw new NoSuchElementException("next on empty iterator")
+        val r = nextOut
+        nextOut = null
+        hasFetched = false
+        numOutputRows += 1
+        r
+      }
+    }
+  }
+}
+
+private[joins] final class SpillBucket(
+    val blockId: TempLocalBlockId,
+    val file: File,
+    val rowCount: Long,
+    val bytesWritten: Long)
+
+private[joins] final class BucketWriter(
+    blockId: TempLocalBlockId,
+    file: File,
+    writer: DiskBlockObjectWriter,
+    writeMetrics: ShuffleWriteMetrics) {
+  private var count: Long = 0L
+  private var finished: Boolean = false
+
+  def write(row: UnsafeRow): Unit = {
+    writer.write(0, row)
+    count += 1L
+  }
+
+  def finish(): SpillBucket = {
+    finished = true
+    try {
+      writer.commitAndGet()
+      writer.close()
+    } catch {
+      case t: Throwable =>
+        writer.revertPartialWritesAndClose()
+        throw t
+    }
+    new SpillBucket(blockId, file, count, writeMetrics.bytesWritten)
+  }
+
+  def revertQuietly(): Unit = {
+    if (!finished) {
+      finished = true
+      try {
+        writer.revertPartialWritesAndClose()
+      } catch {
+        case NonFatal(_) => // best-effort cleanup on failure
+      }
+    }
+  }
+}

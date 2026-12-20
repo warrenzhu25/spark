@@ -46,23 +46,44 @@ case class ShuffledHashJoinExec private (
     isSkewJoin: Boolean = false)
   extends HashJoin with ShuffledJoin {
 
-  override lazy val metrics = Map(
-    "numOutputRows" -> SQLMetrics.createMetric(sparkContext, "number of output rows"),
-    "buildDataSize" -> SQLMetrics.createSizeMetric(sparkContext, "data size of build side"),
-    "buildTime" -> SQLMetrics.createTimingMetric(sparkContext, "time to build hash map"))
+  @transient private lazy val spillEnabled: Boolean = conf.shuffledHashJoinSpillEnabled
+
+  override lazy val metrics = {
+    val base = Map(
+      "numOutputRows" -> SQLMetrics.createMetric(sparkContext, "number of output rows"),
+      "buildDataSize" -> SQLMetrics.createSizeMetric(sparkContext, "data size of build side"),
+      "buildTime" -> SQLMetrics.createTimingMetric(sparkContext, "time to build hash map"))
+    if (spillEnabled) {
+      base ++ Map(
+        "spillSize" -> SQLMetrics.createSizeMetric(sparkContext, "spill size"),
+        "spilledBuckets" -> SQLMetrics.createMetric(sparkContext, "number of spilled buckets"),
+        "smjFallbackBuckets" ->
+          SQLMetrics.createMetric(sparkContext, "number of SMJ fallback buckets"))
+    } else {
+      base
+    }
+  }
 
   override def output: Seq[Attribute] = super[ShuffledJoin].output
 
   override def outputPartitioning: Partitioning = super[ShuffledJoin].outputPartitioning
 
-  override def outputOrdering: Seq[SortOrder] = joinType match {
-    // For outer joins where the outer side is build-side, order cannot be guaranteed.
-    // The algorithm performs an additional un-ordered iteration on build-side (HashedRelation)
-    // to find unmatched rows to satisfy the outer join semantic.
-    case FullOuter => Nil
-    case LeftOuter if buildSide == BuildLeft => Nil
-    case RightOuter if buildSide == BuildRight => Nil
-    case _ => super.outputOrdering
+  override def outputOrdering: Seq[SortOrder] = {
+    if (spillEnabled) {
+      // Grace Hash Join spilling re-buckets rows across disk partitions, so input ordering
+      // is not preserved.
+      Nil
+    } else {
+      joinType match {
+        // For outer joins where the outer side is build-side, order cannot be guaranteed.
+        // The algorithm performs an additional un-ordered iteration on build-side (HashedRelation)
+        // to find unmatched rows to satisfy the outer join semantic.
+        case FullOuter => Nil
+        case LeftOuter if buildSide == BuildLeft => Nil
+        case RightOuter if buildSide == BuildRight => Nil
+        case _ => super.outputOrdering
+      }
+    }
   }
 
   private def validCondForIgnoreDupKey(cond: Expression): Boolean = {
@@ -111,18 +132,61 @@ case class ShuffledHashJoinExec private (
 
   protected override def doExecute(): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")
+    val useSpill = spillEnabled
+    val spillNumPartitions = conf.shuffledHashJoinSpillNumPartitions
+    val spillMaxDepth = conf.shuffledHashJoinSpillMaxDepth
+    val spillMemoryThreshold = conf.shuffledHashJoinSpillMemoryThreshold
+    val smjInMemoryThreshold = conf.sortMergeJoinExecBufferInMemoryThreshold
+    val smjSpillThreshold = conf.sortMergeJoinExecBufferSpillThreshold
+    val buildTime = longMetric("buildTime")
+    val buildDataSize = longMetric("buildDataSize")
+    val spillSize = if (useSpill) longMetric("spillSize") else null
+    val spilledBuckets = if (useSpill) longMetric("spilledBuckets") else null
+    val smjFallbackBuckets = if (useSpill) longMetric("smjFallbackBuckets") else null
+    val allowsNullKey = joinType == FullOuter ||
+      (joinType == LeftOuter && buildSide == BuildLeft) ||
+      (joinType == RightOuter && buildSide == BuildRight)
+
     streamedPlan.execute().zipPartitions(buildPlan.execute()) { (streamIter, buildIter) =>
-      // The closure captures this plan node anyway, so the builder is created in the task, as
-      // `buildBoundKeys` and `ignoreDuplicatedKey` are transient.
-      val hashed = createRelationBuilder(buildBoundKeys).build(buildIter)
-      joinType match {
-        case FullOuter => buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows,
-          isFullOuterJoin = true)
-        case LeftOuter if buildSide.equals(BuildLeft) =>
-          buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows, isFullOuterJoin = false)
-        case RightOuter if buildSide.equals(BuildRight) =>
-          buildSideOrFullOuterJoin(streamIter, hashed, numOutputRows, isFullOuterJoin = false)
-        case _ => join(streamIter, hashed, numOutputRows)
+      val runProbe: (Iterator[InternalRow], HashedRelation) => Iterator[InternalRow] =
+        (sIter, hashed) =>
+          if (allowsNullKey) {
+            buildSideOrFullOuterJoin(
+              sIter, hashed, numOutputRows, isFullOuterJoin = joinType == FullOuter)
+          } else {
+            join(sIter, hashed, numOutputRows)
+          }
+
+      if (useSpill) {
+        val executor = new SpillableShuffledHashJoinExecutor(
+          joinType = joinType,
+          buildSide = buildSide,
+          buildBoundKeys = buildBoundKeys,
+          streamBoundKeys = streamedBoundKeys,
+          buildOutput = buildOutput,
+          streamedOutput = streamedOutput,
+          output = output,
+          condition = condition,
+          allowsNullKey = allowsNullKey,
+          ignoresDuplicatedKey = ignoreDuplicatedKey,
+          numPartitions = spillNumPartitions,
+          maxDepth = spillMaxDepth,
+          memoryThreshold = spillMemoryThreshold,
+          smjInMemoryThreshold = smjInMemoryThreshold,
+          smjSpillThreshold = smjSpillThreshold,
+          buildTime = buildTime,
+          buildDataSize = buildDataSize,
+          numOutputRows = numOutputRows,
+          spillSize = spillSize,
+          spilledBuckets = spilledBuckets,
+          smjFallbackBuckets = smjFallbackBuckets,
+          inMemoryJoinFn = runProbe)
+        executor.execute(streamIter, buildIter)
+      } else {
+        // The closure captures this plan node anyway, so the builder is created in the task, as
+        // `buildBoundKeys` and `ignoreDuplicatedKey` are transient.
+        val hashed = createRelationBuilder(buildBoundKeys).build(buildIter)
+        runProbe(streamIter, hashed)
       }
     }
   }
@@ -345,13 +409,19 @@ case class ShuffledHashJoinExec private (
     streamResultIter ++ buildResultIter
   }
 
-  override def supportCodegen: Boolean = joinType match {
-    case FullOuter => conf.getConf(SQLConf.ENABLE_FULL_OUTER_SHUFFLED_HASH_JOIN_CODEGEN)
-    case LeftOuter if buildSide == BuildLeft =>
-      conf.getConf(SQLConf.ENABLE_BUILD_SIDE_OUTER_SHUFFLED_HASH_JOIN_CODEGEN)
-    case RightOuter if buildSide == BuildRight =>
-      conf.getConf(SQLConf.ENABLE_BUILD_SIDE_OUTER_SHUFFLED_HASH_JOIN_CODEGEN)
-    case _ => true
+  override def supportCodegen: Boolean = {
+    if (spillEnabled) {
+      false
+    } else {
+      joinType match {
+        case FullOuter => conf.getConf(SQLConf.ENABLE_FULL_OUTER_SHUFFLED_HASH_JOIN_CODEGEN)
+        case LeftOuter if buildSide == BuildLeft =>
+          conf.getConf(SQLConf.ENABLE_BUILD_SIDE_OUTER_SHUFFLED_HASH_JOIN_CODEGEN)
+        case RightOuter if buildSide == BuildRight =>
+          conf.getConf(SQLConf.ENABLE_BUILD_SIDE_OUTER_SHUFFLED_HASH_JOIN_CODEGEN)
+        case _ => true
+      }
+    }
   }
 
   override def inputRDDs(): Seq[RDD[InternalRow]] = {

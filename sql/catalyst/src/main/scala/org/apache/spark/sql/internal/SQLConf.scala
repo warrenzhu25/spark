@@ -1411,6 +1411,46 @@ object SQLConf {
       .version("2.3.0")
       .fallbackConf(MEMORY_OFFHEAP_ENABLED)
 
+  val SHUFFLED_HASH_JOIN_SPILL_ENABLED =
+    buildConf("spark.sql.join.shuffledHashJoin.spill.enabled")
+      .doc("When true, ShuffledHashJoinExec spills to disk using recursive Grace Hash Join " +
+        "partitioning (with automatic SortMergeJoin fallback for heavily skewed buckets) " +
+        "instead of failing with SparkOutOfMemoryError when the build side exceeds execution " +
+        "memory.")
+      .version("5.0.0")
+      .booleanConf
+      .createWithDefault(false)
+
+  val SHUFFLED_HASH_JOIN_SPILL_NUM_PARTITIONS =
+    buildConf("spark.sql.join.shuffledHashJoin.spill.numPartitions")
+      .internal()
+      .doc("Number of disk spill buckets per recursion level for spillable ShuffledHashJoinExec.")
+      .version("5.0.0")
+      .intConf
+      .checkValue(v => v >= 2 && v <= 128, "Must be between 2 and 128.")
+      .createWithDefault(32)
+
+  val SHUFFLED_HASH_JOIN_SPILL_MAX_DEPTH =
+    buildConf("spark.sql.join.shuffledHashJoin.spill.maxDepth")
+      .internal()
+      .doc("Maximum recursion depth for Grace Hash Join spilling in ShuffledHashJoinExec before " +
+        "falling back to external SortMergeJoin on a skewed bucket.")
+      .version("5.0.0")
+      .intConf
+      .checkValue(v => v >= 0 && v <= 4, "Must be between 0 and 4.")
+      .createWithDefault(2)
+
+  val SHUFFLED_HASH_JOIN_SPILL_MEMORY_THRESHOLD =
+    buildConf("spark.sql.join.shuffledHashJoin.spill.memoryThreshold")
+      .internal()
+      .doc("Optional per-task build-side memory threshold in bytes that proactively triggers " +
+        "Grace Hash Join spilling in ShuffledHashJoinExec. When 0 (default), spilling triggers " +
+        "only when TaskMemoryManager denies additional page allocation.")
+      .version("5.0.0")
+      .bytesConf(ByteUnit.BYTE)
+      .checkValue(_ >= 0, "Must be non-negative.")
+      .createWithDefault(0L)
+
   val PREFER_SORTMERGEJOIN = buildConf("spark.sql.join.preferSortMergeJoin")
     .internal()
     .doc("When true, prefer sort merge join over shuffled hash join. " +
@@ -11727,6 +11767,15 @@ class SQLConf extends Serializable with Logging with SqlApiConf {
     getConf(ADVANCED_PARTITION_PREDICATE_PUSHDOWN)
 
   def preferSortMergeJoin: Boolean = getConf(PREFER_SORTMERGEJOIN)
+
+  def shuffledHashJoinSpillEnabled: Boolean = getConf(SHUFFLED_HASH_JOIN_SPILL_ENABLED)
+
+  def shuffledHashJoinSpillNumPartitions: Int = getConf(SHUFFLED_HASH_JOIN_SPILL_NUM_PARTITIONS)
+
+  def shuffledHashJoinSpillMaxDepth: Int = getConf(SHUFFLED_HASH_JOIN_SPILL_MAX_DEPTH)
+
+  def shuffledHashJoinSpillMemoryThreshold: Long =
+    getConf(SHUFFLED_HASH_JOIN_SPILL_MEMORY_THRESHOLD)
 
   def splitStreamedSideJoinCondition: Boolean = getConf(SPLIT_STREAMED_SIDE_JOIN_CONDITION)
 
