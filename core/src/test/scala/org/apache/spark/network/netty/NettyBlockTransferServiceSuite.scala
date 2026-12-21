@@ -34,6 +34,7 @@ import org.apache.spark.network.client.{TransportClient, TransportClientFactory}
 import org.apache.spark.network.shuffle.{BlockFetchingListener, DownloadFileManager}
 import org.apache.spark.rpc.{RpcAddress, RpcEndpointRef, RpcTimeout}
 import org.apache.spark.serializer.{JavaSerializer, SerializerManager}
+import org.apache.spark.storage.BlockManagerMessages.{ExecutorLiveness, GetExecutorLiveness}
 
 class NettyBlockTransferServiceSuite
   extends SparkFunSuite
@@ -91,41 +92,49 @@ class NettyBlockTransferServiceSuite
     val port = 17634 + Random.nextInt(10000)
     logInfo("random port for test: " + port)
 
-    val driverEndpointRef = new RpcEndpointRef(new SparkConf()) {
-      override def address: RpcAddress = null
-      override def name: String = "test"
-      override def send(message: Any): Unit = {}
-      // This rpcEndPointRef always return false for unit test to touch ExecutorDeadException.
-      override def ask[T: ClassTag](message: Any, timeout: RpcTimeout): Future[T] = {
-        Future{false.asInstanceOf[T]}
+    for ((isDecommissioned, idx) <- Seq(false, true).zipWithIndex) {
+      val iterPort = port + idx * 10
+      var askedMessage: Any = null
+      val driverEndpointRef = new RpcEndpointRef(new SparkConf()) {
+        override def address: RpcAddress = null
+        override def name: String = "test"
+        override def send(message: Any): Unit = {}
+        override def ask[T: ClassTag](message: Any, timeout: RpcTimeout): Future[T] = {
+          askedMessage = message
+          Future { ExecutorLiveness(isAlive = false, isDecommissioned).asInstanceOf[T] }
+        }
       }
+
+      val clientFactory = mock(classOf[TransportClientFactory])
+      val client = mock(classOf[TransportClient])
+      // This is used to touch an IOException during fetching block.
+      when(client.sendRpc(any(), any())).thenAnswer(_ => { throw new IOException() })
+      var createClientCount = 0
+      when(clientFactory.createClient(any(), any(), any())).thenAnswer(_ => {
+        createClientCount += 1
+        client
+      })
+
+      val listener = mock(classOf[BlockFetchingListener])
+      var caughtException: ExecutorDeadException = null
+      when(listener.onBlockTransferFailure(any(), any(classOf[ExecutorDeadException])))
+        .thenAnswer(inv => { caughtException = inv.getArgument[ExecutorDeadException](1) })
+
+      service0 = createService(iterPort, driverEndpointRef)
+      val clientFactoryField = service0.getClass
+        .getSuperclass.getSuperclass.getDeclaredField("clientFactory")
+      clientFactoryField.setAccessible(true)
+      clientFactoryField.set(service0, clientFactory)
+
+      service0.fetchBlocks("localhost", iterPort, "exec1",
+        Array("block1"), listener, mock(classOf[DownloadFileManager]))
+      assert(createClientCount === 1)
+      assert(askedMessage === GetExecutorLiveness("exec1"))
+      assert(caughtException != null)
+      assert(caughtException.isDecommissioned === isDecommissioned)
+      service0.close()
+      service0 = null
     }
-
-    val clientFactory = mock(classOf[TransportClientFactory])
-    val client = mock(classOf[TransportClient])
-    // This is used to touch an IOException during fetching block.
-    when(client.sendRpc(any(), any())).thenAnswer(_ => {throw new IOException()})
-    var createClientCount = 0
-    when(clientFactory.createClient(any(), any(), any())).thenAnswer(_ => {
-      createClientCount += 1
-      client
-    })
-
-    val listener = mock(classOf[BlockFetchingListener])
-    var hitExecutorDeadException = false
-    when(listener.onBlockTransferFailure(any(), any(classOf[ExecutorDeadException])))
-      .thenAnswer(_ => {hitExecutorDeadException = true})
-
-    service0 = createService(port, driverEndpointRef)
-    val clientFactoryField = service0.getClass
-      .getSuperclass.getSuperclass.getDeclaredField("clientFactory")
-    clientFactoryField.setAccessible(true)
-    clientFactoryField.set(service0, clientFactory)
-
-    service0.fetchBlocks("localhost", port, "exec1",
-      Array("block1"), listener, mock(classOf[DownloadFileManager]))
-    assert(createClientCount === 1)
-    assert(hitExecutorDeadException)
   }
 
   private def verifyServicePort(expectedPort: Int, actualPort: Int): Unit = {

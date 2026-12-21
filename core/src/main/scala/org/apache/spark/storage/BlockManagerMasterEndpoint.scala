@@ -76,6 +76,17 @@ class BlockManagerMasterEndpoint(
   // Set of block managers which are decommissioning
   private val decommissioningBlockManagerSet = new mutable.HashSet[BlockManagerId]
 
+  // Bounded set of executor IDs that have completed decommissioning (capped to avoid unbounded
+  // driver memory growth in long-running applications with dynamic allocation).
+  private val maxTrackedDecommissionedExecutors = 10000
+  private val decommissionedExecutorIds =
+    new java.util.LinkedHashMap[String, java.lang.Boolean](16, 0.75f, false) {
+      override def removeEldestEntry(
+          eldest: java.util.Map.Entry[String, java.lang.Boolean]): Boolean = {
+        size() > maxTrackedDecommissionedExecutors
+      }
+    }
+
   // Mapping from block id to the set of block managers that have the block.
   private val blockLocations = new JHashMap[BlockId, mutable.HashSet[BlockManagerId]]
 
@@ -202,6 +213,13 @@ class BlockManagerMasterEndpoint(
 
     case IsExecutorAlive(executorId) =>
       context.reply(blockManagerIdByExecutor.contains(executorId))
+
+    case GetExecutorLiveness(executorId) =>
+      val isAlive = blockManagerIdByExecutor.contains(executorId)
+      val isDecommissioned =
+        decommissioningBlockManagerSet.exists(_.executorId == executorId) ||
+          decommissionedExecutorIds.containsKey(executorId)
+      context.reply(ExecutorLiveness(isAlive, isDecommissioned))
 
     case GetMatchingBlockIds(filter, askStorageEndpoints) =>
       context.reply(getMatchingBlockIds(filter, askStorageEndpoints))
@@ -532,7 +550,9 @@ class BlockManagerMasterEndpoint(
 
     // Remove the block manager from blockManagerIdByExecutor.
     blockManagerIdByExecutor -= blockManagerId.executorId
-    decommissioningBlockManagerSet.remove(blockManagerId)
+    if (decommissioningBlockManagerSet.remove(blockManagerId)) {
+      decommissionedExecutorIds.put(blockManagerId.executorId, java.lang.Boolean.TRUE)
+    }
 
     // Remove it from blockManagerInfo and remove all the blocks.
     blockManagerInfo.remove(blockManagerId)
@@ -730,6 +750,8 @@ class BlockManagerMasterEndpoint(
       idWithoutTopologyInfo.host,
       idWithoutTopologyInfo.port,
       topologyMapper.getTopologyForHost(idWithoutTopologyInfo.host))
+    // Clear any stale decommissioned status if this executor ID is re-registered.
+    decommissionedExecutorIds.remove(id.executorId)
 
     val time = System.currentTimeMillis()
     executorIdToLocalDirs.put(id.executorId, localDirs)

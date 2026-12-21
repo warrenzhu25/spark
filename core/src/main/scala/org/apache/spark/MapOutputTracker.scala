@@ -831,6 +831,13 @@ private[spark] abstract class MapOutputTracker(conf: SparkConf) extends Logging 
    */
   def unregisterShuffle(shuffleId: Int): Unit
 
+  /**
+   * Refreshes cached map statuses for `shuffleId` if `staleAddress` is still present in the
+   * local cache. Used by reduce tasks to discover migrated shuffle block locations after an
+   * upstream executor is decommissioned without invalidating unrelated shuffles.
+   */
+  def refreshMapStatuses(shuffleId: Int, staleAddress: BlockManagerId): Unit = {}
+
   def stop(): Unit = {}
 }
 
@@ -1611,6 +1618,17 @@ private[spark] class MapOutputTrackerWorker(conf: SparkConf) extends MapOutputTr
    * the same shuffle block.
    */
   private val fetchingLock = new KeyLock[Int]
+
+  override def refreshMapStatuses(shuffleId: Int, staleAddress: BlockManagerId): Unit = {
+    fetchingLock.withLock(shuffleId) {
+      mapStatuses.get(shuffleId).foreach { statuses =>
+        if (statuses.exists(s => s != null && s.location == staleAddress)) {
+          mapStatuses.remove(shuffleId)
+          mergeStatuses.remove(shuffleId)
+        }
+      }
+    }
+  }
 
   override def getMapSizesByExecutorId(
       shuffleId: Int,

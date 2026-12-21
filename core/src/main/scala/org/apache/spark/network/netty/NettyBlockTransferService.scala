@@ -42,7 +42,7 @@ import org.apache.spark.network.util.JavaUtils
 import org.apache.spark.rpc.RpcEndpointRef
 import org.apache.spark.serializer.SerializerManager
 import org.apache.spark.storage.{BlockId, StorageLevel}
-import org.apache.spark.storage.BlockManagerMessages.IsExecutorAlive
+import org.apache.spark.storage.BlockManagerMessages.{ExecutorLiveness, GetExecutorLiveness}
 import org.apache.spark.util.Utils
 
 /**
@@ -140,11 +140,14 @@ private[spark] class NettyBlockTransferService(
           } catch {
             case e: IOException =>
               Try {
-                driverEndPointRef.askSync[Boolean](IsExecutorAlive(execId))
+                driverEndPointRef.askSync[ExecutorLiveness](GetExecutorLiveness(execId))
               } match {
-                case Success(v) if v == false =>
-                  throw ExecutorDeadException(s"The relative remote executor(Id: $execId)," +
-                    " which maintains the block data to fetch is dead.")
+                case Success(liveness) if !liveness.isAlive =>
+                  val state = if (liveness.isDecommissioned) "decommissioned and dead" else "dead"
+                  throw ExecutorDeadException(
+                    s"The relative remote executor(Id: $execId), which maintains the block data " +
+                      s"to fetch is $state.",
+                    isDecommissioned = liveness.isDecommissioned)
                 case _ => throw e
               }
           }

@@ -68,6 +68,15 @@ private[spark] class BlockStoreShuffleReader[K, C](
     doBatchFetch
   }
 
+  private def fetchMigratedBlocks: Boolean = {
+    val conf = SparkEnv.get.conf
+    !conf.get(config.SHUFFLE_SERVICE_ENABLED) &&
+      conf.get(config.DECOMMISSION_ENABLED) &&
+      conf.get(config.STORAGE_DECOMMISSION_ENABLED) &&
+      conf.get(config.STORAGE_DECOMMISSION_SHUFFLE_BLOCKS_ENABLED) &&
+      conf.get(config.STORAGE_DECOMMISSION_FETCH_MIGRATED_BLOCKS_ENABLED)
+  }
+
   /** Read the combined key-values for this reduce task */
   override def read(): Iterator[Product2[K, C]] = {
     val wrappedStreams = new ShuffleBlockFetcherIterator(
@@ -88,7 +97,11 @@ private[spark] class BlockStoreShuffleReader[K, C](
       SparkEnv.get.conf.get(config.SHUFFLE_CHECKSUM_ENABLED),
       SparkEnv.get.conf.get(config.SHUFFLE_CHECKSUM_ALGORITHM),
       readMetrics,
-      fetchContinuousBlocksInBatch).toCompletionIterator
+      fetchContinuousBlocksInBatch,
+      fetchMigratedBlocks = fetchMigratedBlocks,
+      maxMigratedBlockRefetchAttempts =
+        SparkEnv.get.conf.get(config.STORAGE_DECOMMISSION_FETCH_MIGRATED_BLOCKS_MAX_RETRIES)
+    ).toCompletionIterator
 
     val serializerInstance = dep.serializer.newInstance()
 

@@ -32,7 +32,7 @@ import scala.util.{Failure, Success}
 import io.netty.util.internal.OutOfDirectMemoryError
 import org.roaringbitmap.RoaringBitmap
 
-import org.apache.spark.{MapOutputTracker, SparkException, TaskContext}
+import org.apache.spark.{ExecutorDeadException, MapOutputTracker, SparkException, TaskContext}
 import org.apache.spark.MapOutputTracker.SHUFFLE_PUSH_MAP_ID
 import org.apache.spark.errors.SparkCoreErrors
 import org.apache.spark.internal.Logging
@@ -101,7 +101,9 @@ final class ShuffleBlockFetcherIterator(
     checksumAlgorithm: String,
     shuffleMetrics: ShuffleReadMetricsReporter,
     doBatchFetch: Boolean,
-  clock: Clock = new SystemClock())
+    clock: Clock = new SystemClock(),
+    fetchMigratedBlocks: Boolean = false,
+    maxMigratedBlockRefetchAttempts: Int = 3)
   extends Iterator[(BlockId, InputStream)] with DownloadFileManager with Logging {
 
   import ShuffleBlockFetcherIterator._
@@ -123,6 +125,10 @@ final class ShuffleBlockFetcherIterator(
   private[this] var numBlocksProcessed = 0
 
   private[this] val startTimeNs = System.nanoTime()
+
+  // Tracks per-mapIndex refetch attempts across chained executor decommissions (invariant to
+  // ShuffleBlockBatchId splitting/re-merging).
+  private[this] val migratedMapRefetchCounts = new mutable.HashMap[Int, Int]()
 
   /** Host local blocks to fetch, excluding zero-sized blocks. */
   private[this] val hostLocalBlocks = scala.collection.mutable.LinkedHashSet[(BlockId, Int)]()
@@ -312,7 +318,7 @@ final class ShuffleBlockFetcherIterator(
         // Only add the buffer to results queue if the iterator is not zombie,
         // i.e. cleanup() has not been called yet.
         ShuffleBlockFetcherIterator.this.synchronized {
-          if (!isZombie) {
+          if (!isZombie && (!fetchMigratedBlocks || !failedBlocks.contains(blockId))) {
             remainingBlocks -= blockId
             blockOOMRetryCounts.remove(blockId)
             val blkId = BlockId(blockId)
@@ -396,6 +402,21 @@ final class ShuffleBlockFetcherIterator(
                 remainingBlocks -= blockId
                 deferredBlocks += blockId
                 enqueueDeferredFetchRequestIfNecessary()
+              }
+
+            case e: ExecutorDeadException if fetchMigratedBlocks && e.isDecommissioned =>
+              if (!isZombie && (remainingBlocks.nonEmpty || deferredBlocks.nonEmpty)) {
+                // The remote executor is decommissioned and dead, so all remaining and deferred
+                // blocks in this request fail as a single batch. Adding them to `failedBlocks`
+                // causes subsequent per-block failure callbacks for this request to be ignored
+                // via `alreadyFailed`, avoiding per-block tracking state.
+                val batchKeys = (remainingBlocks ++ deferredBlocks).toSet
+                val failedBatch = batchKeys.iterator.map(b => b -> infoMap(b)._2).toMap
+                val failedSize = batchKeys.iterator.map(b => infoMap(b)._1).sum
+                remainingBlocks.clear()
+                deferredBlocks.clear()
+                failedBlocks ++= batchKeys
+                results.put(BlockMigratedFailureResult(address, failedSize, failedBatch))
               }
 
             case _ =>
@@ -1039,6 +1060,14 @@ final class ShuffleBlockFetcherIterator(
           defReqQueue.enqueue(request)
           result = null
 
+        case BlockMigratedFailureResult(address, size, failedBlocks) =>
+          numBlocksInFlightPerAddress(address) -= failedBlocks.size
+          bytesInFlight -= size
+          reqsInFlight -= 1
+          numBlocksToFetch -= failedBlocks.size
+          refetchMigratedBlocks(address, failedBlocks)
+          result = null
+
         case FallbackOnPushMergedFailureResult(blockId, address, size, isNetworkReqDone) =>
           // We get this result in 3 cases:
           // 1. Failure to fetch the data of a remote shuffle chunk. In this case, the
@@ -1316,6 +1345,134 @@ final class ShuffleBlockFetcherIterator(
 
   private[storage] def decreaseNumBlocksToFetch(blocksFetched: Int): Unit = {
     numBlocksToFetch -= blocksFetched
+  }
+
+  /**
+   * Re-fetches shuffle blocks that failed because their source executor was decommissioned.
+   * Executed synchronously on the task thread when `next()` processes a
+   * [[BlockMigratedFailureResult]].
+   */
+  private[this] def refetchMigratedBlocks(
+      address: BlockManagerId,
+      failedBlocks: Map[String, Int]): Unit = {
+    val parsedWithIndex = failedBlocks.map { case (name, mapIndex) => (BlockId(name), mapIndex) }
+    parsedWithIndex.find { case (_, mapIndex) =>
+      migratedMapRefetchCounts.getOrElse(mapIndex, 0) >= maxMigratedBlockRefetchAttempts
+    } match {
+      case Some((blkId, mapIndex)) =>
+        throwFetchFailedException(
+          blkId,
+          mapIndex,
+          address,
+          ExecutorDeadException(
+            s"Exceeded max refetch attempts ($maxMigratedBlockRefetchAttempts) for migrated " +
+              s"block $blkId from decommissioned executor ${address.executorId}.",
+            isDecommissioned = true))
+      case None =>
+    }
+    parsedWithIndex.values.toSet.foreach { mapIndex: Int =>
+      migratedMapRefetchCounts(mapIndex) = migratedMapRefetchCounts.getOrElse(mapIndex, 0) + 1
+    }
+
+    val shuffleId = parsedWithIndex.keysIterator.next() match {
+      case b: ShuffleBlockId => b.shuffleId
+      case b: ShuffleBlockBatchId => b.shuffleId
+      case other =>
+        throw new IllegalStateException(
+          s"Unexpected block id in migrated block refetch: $other")
+    }
+    // Note: ShuffleBlockBatchId.endReduceId is exclusive ([startReduceId, endReduceId)).
+    val (startReduceId, endReduceId) = parsedWithIndex.keysIterator.foldLeft(
+      (Int.MaxValue, Int.MinValue)) {
+      case ((minR, maxR), b: ShuffleBlockId) =>
+        (math.min(minR, b.reduceId), math.max(maxR, b.reduceId + 1))
+      case ((minR, maxR), b: ShuffleBlockBatchId) =>
+        (math.min(minR, b.startReduceId), math.max(maxR, b.endReduceId))
+      case (_, other) =>
+        throw new IllegalStateException(
+          s"Unexpected block id in migrated block refetch: $other")
+    }
+
+    // Build expected individual ShuffleBlockId names for filtering updated map outputs.
+    val expectedIndividualNames: Set[String] = parsedWithIndex.keysIterator.flatMap {
+      case b: ShuffleBlockId => Iterator.single(b.name)
+      case b: ShuffleBlockBatchId =>
+        (b.startReduceId until b.endReduceId).iterator.map { r =>
+          ShuffleBlockId(b.shuffleId, b.mapId, r).name
+        }
+      case other =>
+        throw new IllegalStateException(
+          s"Unexpected block id in migrated block refetch: $other")
+    }.toSet
+
+    // Coalesce sorted unique map indices into contiguous [startIdx, endIdx) ranges so we do not
+    // scan unrelated mappers (avoiding spurious MetadataFetchFailedException on AQE skew splits).
+    val sortedMapIndices = parsedWithIndex.values.toArray.distinct.sorted
+    val mapIndexRanges = new ArrayBuffer[(Int, Int)]()
+    var rangeStart = sortedMapIndices(0)
+    var rangePrev = sortedMapIndices(0)
+    var i = 1
+    while (i < sortedMapIndices.length) {
+      if (sortedMapIndices(i) == rangePrev + 1) {
+        rangePrev = sortedMapIndices(i)
+      } else {
+        mapIndexRanges += ((rangeStart, rangePrev + 1))
+        rangeStart = sortedMapIndices(i)
+        rangePrev = sortedMapIndices(i)
+      }
+      i += 1
+    }
+    mapIndexRanges += ((rangeStart, rangePrev + 1))
+
+    mapOutputTracker.refreshMapStatuses(shuffleId, address)
+    val migratedByBm = new mutable.LinkedHashMap[BlockManagerId, ArrayBuffer[(BlockId, Long, Int)]]
+    mapIndexRanges.foreach { case (startIdx, endIdx) =>
+      mapOutputTracker
+        .getMapSizesByExecutorId(shuffleId, startIdx, endIdx, startReduceId, endReduceId)
+        .filter { case (bm, _) => bm != address }
+        .foreach { case (bm, blocks) =>
+          val matching = blocks.filter { case (bid, _, _) =>
+            expectedIndividualNames.contains(bid.name)
+          }
+          if (matching.nonEmpty) {
+            migratedByBm.getOrElseUpdate(bm, new ArrayBuffer()) ++= matching
+          }
+        }
+    }
+
+    val foundNames = migratedByBm.valuesIterator
+      .flatMap(_.iterator.map(_._1.name))
+      .toSet
+
+    // Verify every failed block was resolved. For a ShuffleBlockBatchId, zero-sized partitions
+    // inside [startReduceId, endReduceId) are omitted by convertMapStatuses, so at least one
+    // constituent block present at a healthy peer confirms the map output was migrated.
+    val missingBlock = parsedWithIndex.find {
+      case (b: ShuffleBlockId, _) => !foundNames.contains(b.name)
+      case (b: ShuffleBlockBatchId, _) =>
+        !(b.startReduceId until b.endReduceId).exists { r =>
+          foundNames.contains(ShuffleBlockId(b.shuffleId, b.mapId, r).name)
+        }
+      case (other, _) => !foundNames.contains(other.name)
+    }
+
+    missingBlock match {
+      case Some((origBlockId, mapIdx)) =>
+        logWarning(log"Migrated block ${MDC(BLOCK_ID, origBlockId)} is missing after executor " +
+          log"${MDC(EXECUTOR_ID, address.executorId)} was decommissioned")
+        throwFetchFailedException(
+          origBlockId,
+          mapIdx,
+          address,
+          ExecutorDeadException(
+            s"Executor ${address.executorId} was decommissioned and migrated block " +
+              s"$origBlockId is unavailable.",
+            isDecommissioned = true))
+      case None =>
+        logInfo(log"Refetching ${MDC(NUM_BLOCKS, foundNames.size)} migrated block(s) from " +
+          log"decommissioned executor ${MDC(EXECUTOR_ID, address.executorId)}")
+        fallbackFetch(migratedByBm.iterator)
+    }
   }
 
   /**
@@ -1647,6 +1804,16 @@ object ShuffleBlockFetcherIterator {
    */
   private[storage]
   case class DeferFetchRequestResult(fetchRequest: FetchRequest) extends FetchResult
+
+  /**
+   * Batch failure result when a fetch request fails because the remote executor was
+   * decommissioned. Handled on the task thread by refreshing MapOutputTracker and re-fetching
+   * the migrated blocks from their new peer locations via [[fallbackFetch]].
+   */
+  private[storage] case class BlockMigratedFailureResult(
+      address: BlockManagerId,
+      size: Long,
+      failedBlocks: Map[String, Int]) extends FetchResult
 
   /**
    * Result of an un-successful fetch of either of these:

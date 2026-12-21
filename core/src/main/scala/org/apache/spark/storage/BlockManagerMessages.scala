@@ -173,6 +173,10 @@ private[spark] object BlockManagerMessages {
 
   case class IsExecutorAlive(executorId: String) extends ToBlockManagerMaster
 
+  case class GetExecutorLiveness(executorId: String) extends ToBlockManagerMaster
+
+  case class ExecutorLiveness(isAlive: Boolean, isDecommissioned: Boolean)
+
   case class GetShufflePushMergerLocations(numMergersNeeded: Int, hostsToFilter: Set[String])
     extends ToBlockManagerMaster
 

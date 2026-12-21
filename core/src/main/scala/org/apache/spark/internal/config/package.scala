@@ -594,6 +594,25 @@ package object config {
       .booleanConf
       .createWithDefault(true)
 
+  private[spark] val STORAGE_DECOMMISSION_FETCH_MIGRATED_BLOCKS_ENABLED =
+    ConfigBuilder("spark.storage.decommission.fetchMigratedBlocks.enabled")
+      .doc("Whether reduce tasks should refresh MapOutputTracker and re-fetch migrated shuffle " +
+        "blocks from peer executors when a source executor is decommissioned, instead of " +
+        "failing the task with FetchFailedException.")
+      .version("5.0.0")
+      .booleanConf
+      .createWithDefault(false)
+
+  private[spark] val STORAGE_DECOMMISSION_FETCH_MIGRATED_BLOCKS_MAX_RETRIES =
+    ConfigBuilder("spark.storage.decommission.fetchMigratedBlocks.maxRetries")
+      .internal()
+      .doc("Maximum number of in-task refetch attempts per shuffle block across chained " +
+        "executor decommissions before falling back to FetchFailedException.")
+      .version("5.0.0")
+      .intConf
+      .checkValue(_ >= 1, "Must be at least 1.")
+      .createWithDefault(3)
+
   private[spark] val STORAGE_DECOMMISSION_SHUFFLE_MAX_THREADS =
     ConfigBuilder("spark.storage.decommission.shuffleBlocks.maxThreads")
       .doc("Maximum number of threads to use in migrating shuffle files.")

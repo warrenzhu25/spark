@@ -197,7 +197,9 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
       checksumEnabled: Boolean = true,
       checksumAlgorithm: String = "ADLER32",
       shuffleMetrics: Option[ShuffleReadMetricsReporter] = None,
-      doBatchFetch: Boolean = false): ShuffleBlockFetcherIterator = {
+      doBatchFetch: Boolean = false,
+      fetchMigratedBlocks: Boolean = false,
+      maxMigratedBlockRefetchAttempts: Int = 3): ShuffleBlockFetcherIterator = {
     val tContext = taskContext.getOrElse(TaskContext.empty())
     new ShuffleBlockFetcherIterator(
       tContext,
@@ -223,7 +225,9 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
       checksumEnabled,
       checksumAlgorithm,
       shuffleMetrics.getOrElse(tContext.taskMetrics().createTempShuffleReadMetrics()),
-      doBatchFetch)
+      doBatchFetch,
+      fetchMigratedBlocks = fetchMigratedBlocks,
+      maxMigratedBlockRefetchAttempts = maxMigratedBlockRefetchAttempts)
   }
   // scalastyle:on argcount
 
@@ -2353,5 +2357,206 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
         toBlockList(Seq(ShuffleMergedBlockId(0, 0, 2)), 2L, SHUFFLE_PUSH_MAP_ID)))
     val fetched = iterator.map(_._1).toList
     assert(fetched.sortBy(_.name) == blocks.keys.toSeq.sortBy(_.name))
+  }
+
+  test("refetch migrated blocks as a batch when remote executor is decommissioned") {
+    val decomBmId = BlockManagerId("decom-exec", "remote-host-1", 1)
+    val peerBmId = BlockManagerId("peer-exec", "remote-host-2", 2)
+    val b0 = ShuffleBlockId(0, 0, 0)
+    val b1 = ShuffleBlockId(0, 1, 0)
+    val b2 = ShuffleBlockId(0, 2, 0)
+    val peerBuffers = Map[BlockId, ManagedBuffer](
+      b0 -> createMockManagedBuffer(),
+      b1 -> createMockManagedBuffer(),
+      b2 -> createMockManagedBuffer()
+    )
+
+    answerFetchBlocks { invocation =>
+      val execId = invocation.getArgument[String](2)
+      val blockIds = invocation.getArgument[Array[String]](3)
+      val listener = invocation.getArgument[BlockFetchingListener](4)
+      if (execId == decomBmId.executorId) {
+        // Simulate OneForOneBlockFetcher.failRemainingBlocks invoking callback per block.
+        val ex = org.apache.spark.ExecutorDeadException(
+          "Executor decom-exec decommissioned and dead", isDecommissioned = true)
+        blockIds.foreach(id => listener.onBlockFetchFailure(id, ex))
+      } else {
+        blockIds.foreach(id => listener.onBlockFetchSuccess(id, peerBuffers(BlockId(id))))
+      }
+    }
+
+    when(mapOutputTracker.getMapSizesByExecutorId(0, 0, 3, 0, 1))
+      .thenAnswer((_: InvocationOnMock) =>
+        Iterator((peerBmId, Seq((b0, 1L, 0), (b1, 1L, 1), (b2, 1L, 2)))))
+
+    val iterator = createShuffleBlockIteratorWithDefaults(
+      Map(decomBmId -> Seq((b0, 1L, 0), (b1, 1L, 1), (b2, 1L, 2))),
+      maxBytesInFlight = 48,
+      checksumEnabled = false,
+      fetchMigratedBlocks = true,
+      maxMigratedBlockRefetchAttempts = 3)
+
+    val fetched = iterator.map(_._1).toList
+    assert(fetched.sortBy(_.name) === Seq(b0, b1, b2).sortBy(_.name))
+    verify(mapOutputTracker, times(1)).refreshMapStatuses(0, decomBmId)
+  }
+
+  test("refetch remaining migrated blocks after partial success in a request") {
+    val decomBmId = BlockManagerId("decom-exec", "remote-host-1", 1)
+    val peerBmId = BlockManagerId("peer-exec", "remote-host-2", 2)
+    val b0 = ShuffleBlockId(0, 0, 0)
+    val b1 = ShuffleBlockId(0, 1, 0)
+    val b2 = ShuffleBlockId(0, 2, 0)
+    val buffers = Map[BlockId, ManagedBuffer](
+      b0 -> createMockManagedBuffer(),
+      b1 -> createMockManagedBuffer(),
+      b2 -> createMockManagedBuffer()
+    )
+
+    answerFetchBlocks { invocation =>
+      val execId = invocation.getArgument[String](2)
+      val blockIds = invocation.getArgument[Array[String]](3)
+      val listener = invocation.getArgument[BlockFetchingListener](4)
+      if (execId == decomBmId.executorId) {
+        listener.onBlockFetchSuccess(blockIds.head, buffers(BlockId(blockIds.head)))
+        val ex = org.apache.spark.ExecutorDeadException(
+          "Executor decom-exec decommissioned and dead", isDecommissioned = true)
+        blockIds.tail.foreach(id => listener.onBlockFetchFailure(id, ex))
+      } else {
+        blockIds.foreach(id => listener.onBlockFetchSuccess(id, buffers(BlockId(id))))
+      }
+    }
+
+    when(mapOutputTracker.getMapSizesByExecutorId(0, 1, 3, 0, 1))
+      .thenAnswer((_: InvocationOnMock) =>
+        Iterator((peerBmId, Seq((b1, 1L, 1), (b2, 1L, 2)))))
+
+    val iterator = createShuffleBlockIteratorWithDefaults(
+      Map(decomBmId -> Seq((b0, 1L, 0), (b1, 1L, 1), (b2, 1L, 2))),
+      maxBytesInFlight = 48,
+      checksumEnabled = false,
+      fetchMigratedBlocks = true)
+
+    val fetched = iterator.map(_._1).toList
+    assert(fetched.sortBy(_.name) === Seq(b0, b1, b2).sortBy(_.name))
+    verify(mapOutputTracker, times(1)).refreshMapStatuses(0, decomBmId)
+  }
+
+  test("fail with FetchFailedException when migrated block is missing or retries exhausted") {
+    val decomBmId = BlockManagerId("decom-exec", "remote-host-1", 1)
+    val peerBmId = BlockManagerId("peer-exec", "remote-host-2", 2)
+    val b0 = ShuffleBlockId(0, 0, 0)
+    val b1 = ShuffleBlockId(0, 1, 0)
+
+    answerFetchBlocks { invocation =>
+      val blockIds = invocation.getArgument[Array[String]](3)
+      val listener = invocation.getArgument[BlockFetchingListener](4)
+      val ex = org.apache.spark.ExecutorDeadException(
+        "decommissioned and dead", isDecommissioned = true)
+      blockIds.foreach(id => listener.onBlockFetchFailure(id, ex))
+    }
+
+    // Missing b1 after refresh -> FetchFailedException.
+    when(mapOutputTracker.getMapSizesByExecutorId(0, 0, 2, 0, 1))
+      .thenAnswer((_: InvocationOnMock) => Iterator((peerBmId, Seq((b0, 1L, 0)))))
+
+    val iterMissing = createShuffleBlockIteratorWithDefaults(
+      Map(decomBmId -> Seq((b0, 1L, 0), (b1, 1L, 1))),
+      maxBytesInFlight = 48,
+      checksumEnabled = false,
+      fetchMigratedBlocks = true)
+
+    intercept[FetchFailedException] {
+      iterMissing.next()
+    }
+
+    // Chained decommission exceeding maxMigratedBlockRefetchAttempts = 2 -> FetchFailedException.
+    var peerSeq = 0
+    when(mapOutputTracker.getMapSizesByExecutorId(0, 0, 1, 0, 1))
+      .thenAnswer((_: InvocationOnMock) => {
+        peerSeq += 1
+        Iterator((BlockManagerId(s"peer-$peerSeq", s"host-$peerSeq", peerSeq), Seq((b0, 1L, 0))))
+      })
+
+    val iterChained = createShuffleBlockIteratorWithDefaults(
+      Map(decomBmId -> Seq((b0, 1L, 0))),
+      maxBytesInFlight = 48,
+      checksumEnabled = false,
+      fetchMigratedBlocks = true,
+      maxMigratedBlockRefetchAttempts = 2)
+
+    intercept[FetchFailedException] {
+      iterChained.next()
+    }
+    assert(peerSeq === 2)
+  }
+
+  test("refetch migrated ShuffleBlockBatchId when doBatchFetch is enabled") {
+    val decomBmId = BlockManagerId("decom-exec", "remote-host-1", 1)
+    val peerBmId = BlockManagerId("peer-exec", "remote-host-2", 2)
+    val b0 = ShuffleBlockId(0, 0, 0)
+    val b1 = ShuffleBlockId(0, 0, 1)
+    // ShuffleBlockBatchId.endReduceId is exclusive: reduce 0 and 1 merge to (0, 0, 0, 2).
+    val batchId = ShuffleBlockBatchId(0, 0, 0, 2)
+    val unrelatedNeighbor = ShuffleBlockId(0, 0, 2)
+    val batchBuf = createMockManagedBuffer()
+
+    answerFetchBlocks { invocation =>
+      val execId = invocation.getArgument[String](2)
+      val blockIds = invocation.getArgument[Array[String]](3)
+      val listener = invocation.getArgument[BlockFetchingListener](4)
+      if (execId == decomBmId.executorId) {
+        val ex = org.apache.spark.ExecutorDeadException(
+          "Executor decom-exec decommissioned and dead", isDecommissioned = true)
+        blockIds.foreach(id => listener.onBlockFetchFailure(id, ex))
+      } else {
+        assert(blockIds.toSeq === Seq(batchId.name))
+        listener.onBlockFetchSuccess(batchId.name, batchBuf)
+      }
+    }
+
+    // Include an unrelated neighbor partition (reduceId = 2) to verify endReduceId is exclusive.
+    when(mapOutputTracker.getMapSizesByExecutorId(0, 0, 1, 0, 2))
+      .thenAnswer((_: InvocationOnMock) =>
+        Iterator((peerBmId, Seq((b0, 1L, 0), (b1, 1L, 0), (unrelatedNeighbor, 1L, 0)))))
+
+    val iterator = createShuffleBlockIteratorWithDefaults(
+      Map(decomBmId -> Seq((b0, 1L, 0), (b1, 1L, 0))),
+      maxBytesInFlight = 48,
+      checksumEnabled = false,
+      doBatchFetch = true,
+      fetchMigratedBlocks = true)
+
+    val fetched = iterator.map(_._1).toList
+    assert(fetched === Seq(batchId))
+    verify(mapOutputTracker, times(1)).refreshMapStatuses(0, decomBmId)
+  }
+
+  test("do not refetch when feature disabled or executor death is not due to decommission") {
+    val deadBmId = BlockManagerId("dead-exec", "remote-host-1", 1)
+    val b0 = ShuffleBlockId(0, 0, 0)
+    var currentIsDecom = true
+
+    answerFetchBlocks { invocation =>
+      val blockIds = invocation.getArgument[Array[String]](3)
+      val listener = invocation.getArgument[BlockFetchingListener](4)
+      val ex = org.apache.spark.ExecutorDeadException(
+        "Executor dead", isDecommissioned = currentIsDecom)
+      blockIds.foreach(id => listener.onBlockFetchFailure(id, ex))
+    }
+
+    for ((enabled, isDecom) <- Seq((false, true), (true, false))) {
+      currentIsDecom = isDecom
+      val iterator = createShuffleBlockIteratorWithDefaults(
+        Map(deadBmId -> Seq((b0, 1L, 0))),
+        maxBytesInFlight = 48,
+        checksumEnabled = false,
+        fetchMigratedBlocks = enabled)
+
+      intercept[FetchFailedException] {
+        iterator.next()
+      }
+      verify(mapOutputTracker, times(0)).refreshMapStatuses(any(), any())
+    }
   }
 }
