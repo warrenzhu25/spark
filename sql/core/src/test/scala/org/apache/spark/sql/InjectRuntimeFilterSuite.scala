@@ -1203,9 +1203,9 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
       // bf1 as creation side and inject runtime filter for bf2 and bf3.
       assertRewroteWithBloomFilter("select * from (select * from bf1 left semi join bf2 on " +
         "bf1.c1 = bf2.c2 where bf1.a1 = 5) as a join bf3 on bf3.c3 = a.c1", 2)
-      // left anti join unsupported. bf1 as creation side and inject runtime filter for bf3.
+      // bf1 as creation side and inject runtime filter for bf2 and bf3.
       assertRewroteWithBloomFilter("select * from (select * from bf1 left anti join bf2 on " +
-        "bf1.c1 = bf2.c2 where bf1.a1 = 5) as a join bf3 on bf3.c3 = a.c1")
+        "bf1.c1 = bf2.c2 where bf1.a1 = 5) as a join bf3 on bf3.c3 = a.c1", 2)
       // bf2 as creation side and inject runtime filter for bf1 and bf3(by passing key).
       assertRewroteWithBloomFilter("select * from (select * from bf1 left semi join bf2 on " +
         "(bf1.c1 = bf2.c2 and bf2.a2 = 5)) as a join bf3 on bf3.c3 = a.c1", 2)
@@ -2503,6 +2503,157 @@ class InjectRuntimeFilterSuite extends SharedSparkSession
       assert(subqueryIds.size == 1, "Missing or unexpected SubqueryExec in the plan")
       assert(reusedSubqueryIds.size == 1,
         "Missing or unexpected reused ReusedSubqueryExec in the plan")
+    }
+  }
+
+  test("Runtime bloom filter prunes right side of LeftAnti (NOT EXISTS) and ExistenceJoin") {
+    withSQLConf(
+      SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "3000",
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+      // LeftAnti (NOT EXISTS) with selective left side prunes right side (TPC-H Q21 shape).
+      assertRewroteWithBloomFilter(
+        """
+          |SELECT bf1.a1, bf1.c1
+          |FROM bf1
+          |WHERE bf1.a1 = 5 AND NOT EXISTS (
+          |  SELECT 1 FROM bf2 WHERE bf2.c2 = bf1.c1 AND bf2.b2 <> bf1.b1
+          |)
+        """.stripMargin)
+
+      // Chained LeftSemi + LeftAnti prunes both right sides (TPC-H Q21 shape).
+      assertRewroteWithBloomFilter(
+        """
+          |SELECT bf1.a1, bf1.c1
+          |FROM bf1
+          |WHERE bf1.a1 = 5
+          |  AND EXISTS (SELECT 1 FROM bf2 WHERE bf2.c2 = bf1.c1 AND bf2.b2 <> bf1.b1)
+          |  AND NOT EXISTS (SELECT 1 FROM bf3 WHERE bf3.c3 = bf1.c1 AND bf3.b3 <> bf1.b1)
+        """.stripMargin, 2)
+
+      // ExistenceJoin (OR EXISTS) prunes right side from selective left side.
+      assertRewroteWithBloomFilter(
+        """
+          |SELECT bf1.a1, bf1.c1
+          |FROM bf1
+          |WHERE bf1.a1 = 5 AND (bf1.b1 < 10 OR EXISTS (
+          |  SELECT 1 FROM bf2 WHERE bf2.c2 = bf1.c1
+          |))
+        """.stripMargin)
+
+      // Negative case: NOT IN (NullAwareAntiJoin) must NOT prune right side.
+      assertDidNotRewriteWithBloomFilter(
+        """
+          |SELECT bf1.a1, bf1.c1
+          |FROM bf1
+          |WHERE bf1.a1 = 5 AND bf1.c1 NOT IN (SELECT bf2.c2 FROM bf2)
+        """.stripMargin)
+
+      // Result equivalence with explicit NULL keys on both sides for LeftAnti & ExistenceJoin.
+      import testImplicits._
+      val nullLeft = (0 until 200).map { i =>
+        val k: java.lang.Integer = if (i % 10 == 0) null else Int.box(i % 40)
+        (i % 20, k, i)
+      }.toDF("a", "k", "v")
+      val nullRight = (0 until 200).map { i =>
+        val k: java.lang.Integer = if (i % 15 == 0) null else Int.box(i % 50)
+        (k, i * 2)
+      }.toDF("k", "v")
+      withTempView("nl_left", "nl_right") {
+        nullLeft.createOrReplaceTempView("nl_left")
+        nullRight.createOrReplaceTempView("nl_right")
+        withSQLConf(
+          SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "0") {
+          for (q <- Seq(
+            "SELECT l.k, l.v FROM nl_left l WHERE l.a = 3 AND NOT EXISTS " +
+              "(SELECT 1 FROM nl_right r WHERE r.k = l.k AND r.v <> l.v)",
+            "SELECT l.k, l.v FROM nl_left l WHERE l.a = 3 AND (l.v < 15 OR EXISTS " +
+              "(SELECT 1 FROM nl_right r WHERE r.k = l.k))")) {
+            val expected = withSQLConf(SQLConf.RUNTIME_BLOOM_FILTER_ENABLED.key -> "false") {
+              sql(q).collect()
+            }
+            checkAnswer(sql(q), expected)
+          }
+        }
+      }
+    }
+  }
+
+  test("Runtime bloom filter extracts creation side through Aggregate over selective scan") {
+    withSQLConf(
+      SQLConf.RUNTIME_BLOOM_FILTER_APPLICATION_SIDE_SCAN_SIZE_THRESHOLD.key -> "3000",
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1") {
+      // Plain WHERE ... GROUP BY as creation side.
+      assertRewroteWithBloomFilter(
+        """
+          |SELECT bf1.c1, agg.s
+          |FROM bf1 JOIN (
+          |  SELECT c2 AS aliased_c2, sum(b2) AS s
+          |  FROM bf2
+          |  WHERE a2 = 62
+          |  GROUP BY c2
+          |) agg ON bf1.c1 = agg.aliased_c2
+        """.stripMargin)
+
+      // Aggregate over selectively filtered scan with HAVING (HAVING dropped safely in BF).
+      assertRewroteWithBloomFilter(
+        """
+          |SELECT bf1.c1, agg.s
+          |FROM bf1 JOIN (
+          |  SELECT c2 AS aliased_c2, sum(b2) AS s
+          |  FROM bf2
+          |  WHERE a2 = 62
+          |  GROUP BY c2
+          |  HAVING sum(b2) > 0
+          |) agg ON bf1.c1 = agg.aliased_c2
+        """.stripMargin)
+
+      // Negative case: Aggregate over unfiltered scan (only HAVING) must NOT inject BloomFilter.
+      assertDidNotRewriteWithBloomFilter(
+        """
+          |SELECT bf1.c1, agg.s
+          |FROM bf1 JOIN (
+          |  SELECT c2, sum(b2) AS s
+          |  FROM bf2
+          |  GROUP BY c2
+          |  HAVING sum(b2) > 100
+          |) agg ON bf1.c1 = agg.c2
+        """.stripMargin)
+
+      // Negative case: ROLLUP/CUBE introduces Expand -> must NOT extract.
+      assertDidNotRewriteWithBloomFilter(
+        """
+          |SELECT bf1.c1, agg.s
+          |FROM bf1 JOIN (
+          |  SELECT c2, sum(b2) AS s
+          |  FROM bf2
+          |  WHERE a2 = 62
+          |  GROUP BY ROLLUP(c2)
+          |) agg ON bf1.c1 = agg.c2
+        """.stripMargin)
+
+      // Negative case: joining on an aggregate output (max(c2)) must NOT extract.
+      assertDidNotRewriteWithBloomFilter(
+        """
+          |SELECT bf1.c1, agg.mc
+          |FROM bf1 JOIN (
+          |  SELECT b2, max(c2) AS mc
+          |  FROM bf2
+          |  WHERE a2 = 62
+          |  GROUP BY b2
+          |) agg ON bf1.c1 = agg.mc
+        """.stripMargin)
+
+      // Negative case: nondeterministic key over Aggregate must NOT extract.
+      assertDidNotRewriteWithBloomFilter(
+        """
+          |SELECT bf1.c1, agg.k
+          |FROM bf1 JOIN (
+          |  SELECT c2 + CAST(rand() * 10 AS INT) AS k
+          |  FROM bf2
+          |  WHERE a2 = 62
+          |  GROUP BY c2
+          |) agg ON bf1.c1 = agg.k
+        """.stripMargin)
     }
   }
 }

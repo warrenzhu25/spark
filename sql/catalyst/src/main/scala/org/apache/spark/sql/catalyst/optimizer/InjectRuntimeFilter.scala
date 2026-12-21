@@ -21,6 +21,7 @@ import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.aggregate.BloomFilterAggregate
 import org.apache.spark.sql.catalyst.optimizer.PerPartitionRuntimeFilterSubquery.{withoutPlaceholders, WithPlaceholders}
 import org.apache.spark.sql.catalyst.planning.{ExtractEquiJoinKeys, ExtractSingleColumnNullAwareAntiJoin}
+import org.apache.spark.sql.catalyst.plans.{ExistenceJoin, LeftAnti}
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern.{EXTERNAL_UDF, INVOKE, JSON_TO_STRUCT, LIKE_FAMLIY, LOAD_FILE_CONTENT, PER_PARTITION_RUNTIME_FILTER_SUBQUERY, PYTHON_UDF, REGEXP_EXTRACT_FAMILY, REGEXP_REPLACE, SCALA_UDF}
@@ -304,6 +305,29 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
           hasHitSelectiveFilter = hasHitSelectiveFilter || isLikelySelective(condition),
           currentPlan,
           targetKey)
+      case agg @ Aggregate(groupingExpressions, _, child, _)
+          if groupingExpressions.nonEmpty && !child.isInstanceOf[Expand] =>
+        // An Aggregate over a filtered child outputs a subset of its child's grouping-key values.
+        // Dropping any HAVING filters above `agg` yields a valid superset for Bloom filter
+        // pruning without re-running the aggregation inside the Bloom filter subquery.
+        // `getAliasMap(agg)` already excludes AggregateExpressions, and `cannotFail` ensures
+        // dropping HAVING cannot evaluate a nondeterministic or ANSI-fallible expression on
+        // filtered-out groups.
+        val unaliasedTarget = replaceAlias(targetKey, getAliasMap(agg))
+        if (unaliasedTarget.references.nonEmpty &&
+            unaliasedTarget.references.subsetOf(child.outputSet) &&
+            isSimpleExpression(unaliasedTarget) &&
+            cannotFail(unaliasedTarget)) {
+          extract(
+            child,
+            AttributeSet.empty,
+            hasHitFilter = false,
+            hasHitSelectiveFilter = false,
+            currentPlan = child,
+            targetKey = unaliasedTarget)
+        } else {
+          None
+        }
       case ExtractEquiJoinKeys(joinType, lkeys, rkeys, _, _, left, right, _) =>
         // Runtime filters use one side of the [[Join]] to build a set of join key values and prune
         // the other side of the [[Join]]. It's also OK to use a superset of the join key values
@@ -671,6 +695,16 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
     }
   }
 
+  private def canPruneRightWithBloomFilter(join: Join): Boolean = join.joinType match {
+    case LeftAnti =>
+      // Defensive guard: ExtractEquiJoinKeys already excludes single/multi-column NullAwareAntiJoin
+      // (NOT IN with NULLs) whose condition is Or(EqualTo, IsNull), where filtering NULL rows on
+      // the right side would change semantics.
+      ExtractSingleColumnNullAwareAntiJoin.unapply(join).isEmpty
+    case _: ExistenceJoin => true
+    case other => canPruneRight(other)
+  }
+
   private def tryInjectRuntimeFilter(plan: LogicalPlan): LogicalPlan = {
     var filterCounter = 0
     // Per-partition bloom filters count apart, under a limit of the same value. So one that is
@@ -790,7 +824,7 @@ object InjectRuntimeFilter extends Rule[LogicalPlan] with PredicateHelper with J
             // 2. The current join is a shuffle join or a broadcast join that
             //    has a shuffle below it
             // 3. There is no bloom filter on the right key yet
-            lazy val rightCreationSide = if (canPruneRight(joinType) &&
+            lazy val rightCreationSide = if (canPruneRightWithBloomFilter(join) &&
                 (hasShuffle || probablyHasShuffle(right)) && !hasBloomFilter(newRight, r)) {
               creationSide(right, r, left, l)
             } else {
