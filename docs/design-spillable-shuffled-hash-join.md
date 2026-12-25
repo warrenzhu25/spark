@@ -98,16 +98,28 @@ Protects against extreme single-key skew where recursive hashing cannot split a 
 ## 6. Verification & Benchmark Results
 
 ### Unit & Regression Tests
-- **`SpillableShuffledHashJoinSuite` (8/8 passing):**
+- **`SpillableShuffledHashJoinSuite` (17/17 passing):**
   - In-memory fast path (0 spill, exact match with SMJ).
   - All join types (`INNER`, `LEFT OUTER`, `RIGHT OUTER`, `FULL OUTER`, `LEFT SEMI`, `LEFT ANTI`) x non-equi filters x both build sides x NULL keys under Grace spill.
   - Extreme single-key skew triggering SMJ fallback across `INNER`, `LEFT OUTER`, `FULL OUTER`, `LEFT SEMI`, `LEFT ANTI`.
-  - `ExistenceJoin` (`OR EXISTS`) under both Grace spill and SMJ skew fallback.
-  - Multi-column keys with partial NULLs + `LIMIT` early termination resource cleanup.
-  - Corner cases: runtime-empty build/probe/both sides, all-NULL keys, disjoint keys.
-  - Null-safe equality (`<=>`) under Grace spill and SMJ fallback.
-  - `maxDepth = 0` direct SMJ fallback, complex types (`String`/`Decimal`/`Array`/`Struct`), and `outputOrdering`/`supportCodegen` plan invariants.
+  - `ExistenceJoin` (`OR EXISTS`) and `LeftSingle` (including `SCALAR_SUBQUERY_TOO_MANY_ROWS` on duplicate matches) under both Grace spill and SMJ skew fallback.
+  - Multi-column keys with partial NULLs + `LIMIT` early termination with `TaskMemoryManager` zero-leak assertions.
+  - Empty build bucket probe-skip (`INNER` spills strictly fewer bytes than `LEFT OUTER`) and bounded deterministic fan-out (`computeFanOut`).
+  - Corner cases: runtime-empty build/probe/both sides, all-NULL keys, disjoint keys, missing/truncated spill file `IOException` + immediate stream/file cleanup.
+  - Whole-Stage Codegen dynamic fallback (single `tryBuildInMemory`, exact `numOutputRows`, fused `LocalLimitExec` early stop, `ScalarSubquery` zero `SparkPlan` closure leak, `InSubqueryExec` guard).
+  - `LongHashedRelation` fast path (extreme `Long` keys, `pageHeaderBytes` lower-bound clamp, `ignoresDuplicatedKey` dedup without spurious spill, `SpilledLong(null, null)`, `TestMemoryManager` real OOM atomicity).
 - **`InnerJoinSuite` (75/75 passing):** Full existing join regression suite passes with zero regressions.
+
+### 4-Way Microbenchmark (Whole-Stage Codegen Dynamic Fallback + `LongHashedRelation` Fast Path)
+**Environment:** AMD EPYC 7B13, OpenJDK 27, `local[4]`, `-Xmx8g` (`SpillableShuffledHashJoinBenchmark`). With `spill.enabled = true`, the in-memory no-spill fast path stays within **`-2.7% to +0.7%`** of native non-spillable `ShuffledHashJoin (Codegen)` across all 5 workloads (zero overhead):
+
+| Scenario | 1. SMJ (Default) | 2. Native SHJ (Codegen) | **3. Spillable SHJ (No-Spill)** | vs Native SHJ | Before Codegen / LongMap | 4. Grace Spill / Fallback |
+|---|---:|---:|---:|---:|---:|---:|
+| **S1: Single-Long Key (4M×500K)** | 1232 ms | 1160 ms | **1152 ms (1.1× SMJ)** | **-0.7%** | 1336 ms | 1471 ms (44.5 MB) |
+| **S2: Composite String+Int (2M×400K)** | 1296 ms | 806 ms | **807 ms (1.6× SMJ)** | **+0.1%** | 887 ms | **1072 ms (1.2× SMJ, 45.4 MB)** |
+| **S3: Sparse Build (2M×200K)** | 2335 ms | 3901 ms | **3797 ms** | **-2.7%** | 4302 ms | 5468 ms (2.6 MB) |
+| **S4: Left Outer + Residual (1.5M×300K)** | 446 ms | 385 ms | **382 ms (1.2× SMJ)** | **-0.8%** | 447 ms | 531 ms (18.5 MB) |
+| **S5: Extreme Single-Key Skew (100K×100K)** | 1068 ms | 1357 ms | **1366 ms** | **+0.7%** | 4113 ms | 3422 ms (SMJ Fallback) |
 
 ### Multi-Worker Spark Standalone Benchmarks
 **Cluster:** 1 Master + 4 Workers (8 Executors x 8 cores / 9 GiB RAM = 64 cores, 72 GiB executor RAM), AQE enabled, `autoBroadcastJoinThreshold = 10 MiB`. Every query verified for exact row count and sorted SHA-256 row digest equality against Baseline SMJ (`preferSortMergeJoin = true`, `spill.enabled = false`).
@@ -120,7 +132,7 @@ Protects against extreme single-key skew where recursive hashing cannot split a 
 
 ---
 
-## 7. Follow-Up Work
-1. **Whole-stage codegen / `LongHashedRelation` fast path** when spill is enabled but not triggered.
-2. **Adaptive fan-out sizing** (choosing `numPartitions` dynamically based on spill pressure to bound per-task open writer buffer memory).
-3. **Config version alignment:** Confirm target release version (`4.3.0` vs `5.0.0`) per Spark backport policy before PR merge.
+## 7. Status & Follow-Up Work
+1. ~~**Whole-stage codegen / `LongHashedRelation` fast path** when spill is enabled but not triggered~~ — **Completed** (`2c5ab953a06`, `9a5976f7e50`).
+2. ~~**Bounded fan-out sizing** (`computeFanOut`) & **empty build bucket probe-skip**~~ — **Completed** (`c2bed3103c8`).
+3. **Config version alignment:** Confirm target release version (`4.3.0` vs `5.0.0`) per Spark backport policy before PR merge, keeping `spark.sql.join.preferSortMergeJoin = true` by default.

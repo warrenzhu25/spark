@@ -98,16 +98,28 @@
 ## 6. 验证与 Benchmark 实测结果
 
 ### 单元测试与回归测试
-- **`SpillableShuffledHashJoinSuite`（8/8 全部通过）**：
+- **`SpillableShuffledHashJoinSuite`（17/17 全部通过）**：
   - 纯内存快路径（0 spill，结果与 SMJ 完全一致）。
   - 全 Join 类型（`INNER`、`LEFT OUTER`、`RIGHT OUTER`、`FULL OUTER`、`LEFT SEMI`、`LEFT ANTI`）x 非等值过滤 x 左右 build side x NULL key 的 Grace 落盘校验。
   - 单 key 极端倾斜触发外部 SMJ 回退（覆盖 `INNER`、`LEFT OUTER`、`FULL OUTER`、`LEFT SEMI`、`LEFT ANTI`）。
-  - `ExistenceJoin`（`OR EXISTS`）在 Grace 落盘和 SMJ 回退下的正确性校验。
-  - 多列 key 含部分 NULL + `LIMIT` 提前终止的资源清理校验。
-  - 边界场景：运行时空表（左空/右空/全空）、全 NULL key、无交集 key。
-  - Null-safe 等值（`<=>`）在 Grace 落盘与 SMJ 回退下的校验。
-  - `maxDepth = 0` 直接 SMJ 回退、复杂类型（`String`/`Decimal`/`Array`/`Struct`）以及 `outputOrdering`/`supportCodegen` 计划不变量校验。
+  - `ExistenceJoin`（`OR EXISTS`）与 `LeftSingle`（含多行匹配抛 `SCALAR_SUBQUERY_TOO_MANY_ROWS`）在 Grace 落盘和 SMJ 回退下的正确性校验。
+  - 多列 key 含部分 NULL + `LIMIT` 提前终止的 `TaskMemoryManager` 内存零泄漏校验。
+  - 空 Build Bucket 跳过 Probe 落盘（`INNER` 落盘量严格小于 `LEFT OUTER`）与有界扇出 `computeFanOut`。
+  - 边界场景：运行时空表（左空/右空/全空）、全 NULL key、无交集 key、缺失/截断 spill 文件 `IOException` 及立即删文件关流。
+  - Whole-Stage Codegen 动态回退（单次 `tryBuildInMemory`、`numOutputRows` 精确无双计、融合 `LocalLimitExec` 早停、`ScalarSubquery` 闭包零 `SparkPlan` 泄漏、`InSubqueryExec` 守卫）。
+  - `LongHashedRelation` 快速路径（极端 `Long` key、`pageHeaderBytes` 下界保护、`ignoresDuplicatedKey` 防误 spill、`SpilledLong(null, null)`、`TestMemoryManager` 真实 OOM 原子性校验）。
 - **`InnerJoinSuite`（75/75 全部通过）**：原有 Join 回归测试零退化。
+
+### 4 组配置微基准实测（Whole-Stage Codegen 动态回退 + `LongHashedRelation` 快速路径）
+**环境**：AMD EPYC 7B13，OpenJDK 27，`local[4]`，`-Xmx8g`（见 `SpillableShuffledHashJoinBenchmark`）。开启 `spill.enabled = true` 后，全部 5 场景不落盘热路径与原生不可 spill SHJ 误差在 **`-2.7% ~ +0.7%`** 内（零性能税）：
+
+| 场景 | 1. SMJ (Default) | 2. Native SHJ (Codegen) | **3. Spillable SHJ (No-Spill)** | 相对 Native SHJ | 优化前（无 Codegen / 无 LongMap） | 4. Grace Spill / Fallback |
+|---|---:|---:|---:|---:|---:|---:|
+| **S1: 单 Long Key (4M×500K)** | 1232 ms | 1160 ms | **1152 ms (1.1× SMJ)** | **-0.7%** | 1336 ms | 1471 ms (44.5 MB) |
+| **S2: 复合 String+Int (2M×400K)** | 1296 ms | 806 ms | **807 ms (1.6× SMJ)** | **+0.1%** | 887 ms | **1072 ms (1.2× SMJ, 45.4 MB)** |
+| **S3: 稀疏 Build (2M×200K)** | 2335 ms | 3901 ms | **3797 ms** | **-2.7%** | 4302 ms | 5468 ms (2.6 MB) |
+| **S4: Left Outer + Residual (1.5M×300K)** | 446 ms | 385 ms | **382 ms (1.2× SMJ)** | **-0.8%** | 447 ms | 531 ms (18.5 MB) |
+| **S5: 极端单 Key 倾斜 (100K×100K)** | 1068 ms | 1357 ms | **1366 ms** | **+0.7%** | 4113 ms | 3422 ms (SMJ Fallback) |
 
 ### 多 Worker Spark Standalone 集群 Benchmark
 **集群配置**：1 Master + 4 Workers（8 Executors x 8 核 / 9 GiB 内存 = 共 64 核、72 GiB Executor 内存），开启 AQE，`autoBroadcastJoinThreshold = 10 MiB`。每条查询均与 Baseline SMJ（`preferSortMergeJoin = true, spill.enabled = false`）逐条校验总行数与排序后的全量行 SHA-256 摘要。
@@ -120,7 +132,7 @@
 
 ---
 
-## 7. 后续演进方向
-1. 在开启 spill 但未触发落盘的快路径上，支持 Whole-Stage Codegen 与 `LongHashedRelation`。
-2. 自适应扇出（根据落盘压力动态调整 `numPartitions`，控制单任务同时打开的 writer 缓冲区内存）。
-3. 提 PR 前按 Spark backport 策略确认配置项的 `.version(...)`（`4.3.0` 或 `5.0.0`）。
+## 7. 演进状态与后续事项
+1. ~~在开启 spill 但未触发落盘的快路径上，支持 Whole-Stage Codegen 与 `LongHashedRelation`~~ — **已完成**（`2c5ab953a06`、`9a5976f7e50`）。
+2. ~~有界扇出（按递归深度与 `memoryThreshold` 控制单任务同时打开的 writer 缓冲区内存）及空 Build Bucket 跳过 Probe 落盘~~ — **已完成**（`c2bed3103c8`）。
+3. 提 PR 前按 Spark backport 策略确认配置项的 `.version(...)`（`4.3.0` 或 `5.0.0`），并保持 `spark.sql.join.preferSortMergeJoin = true` 默认不变。
