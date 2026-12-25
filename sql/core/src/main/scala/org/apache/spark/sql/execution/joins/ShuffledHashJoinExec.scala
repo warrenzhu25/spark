@@ -133,11 +133,11 @@ case class ShuffledHashJoinExec private (
   protected override def doExecute(): RDD[InternalRow] = {
     val numOutputRows = longMetric("numOutputRows")
     val useSpill = spillEnabled
-    val spillNumPartitions = conf.shuffledHashJoinSpillNumPartitions
-    val spillMaxDepth = conf.shuffledHashJoinSpillMaxDepth
-    val spillMemoryThreshold = conf.shuffledHashJoinSpillMemoryThreshold
-    val smjInMemoryThreshold = conf.sortMergeJoinExecBufferInMemoryThreshold
-    val smjSpillThreshold = conf.sortMergeJoinExecBufferSpillThreshold
+    val spillNumPartitions = if (useSpill) conf.shuffledHashJoinSpillNumPartitions else 0
+    val spillMaxDepth = if (useSpill) conf.shuffledHashJoinSpillMaxDepth else 0
+    val spillMemoryThreshold = if (useSpill) conf.shuffledHashJoinSpillMemoryThreshold else 0L
+    val smjInMemoryThreshold = if (useSpill) conf.sortMergeJoinExecBufferInMemoryThreshold else 0
+    val smjSpillThreshold = if (useSpill) conf.sortMergeJoinExecBufferSpillThreshold else 0
     val buildTime = longMetric("buildTime")
     val buildDataSize = longMetric("buildDataSize")
     val spillSize = if (useSpill) longMetric("spillSize") else null

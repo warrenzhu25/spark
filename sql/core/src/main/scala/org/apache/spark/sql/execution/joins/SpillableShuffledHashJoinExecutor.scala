@@ -17,11 +17,11 @@
 
 package org.apache.spark.sql.execution.joins
 
-import java.io.{BufferedInputStream, Closeable, File, FileInputStream}
+import java.io.{BufferedInputStream, Closeable, File, FileInputStream, InputStream, IOException}
 import java.util.BitSet
 import java.util.concurrent.TimeUnit.NANOSECONDS
 
-import scala.collection.mutable.{ArrayBuffer, HashSet}
+import scala.collection.mutable.HashSet
 import scala.util.control.NonFatal
 
 import org.apache.spark.{SparkEnv, TaskContext}
@@ -78,8 +78,15 @@ private[joins] class SpillableShuffledHashJoinExecutor(
     smjFallbackBuckets: SQLMetric,
     inMemoryJoinFn: (Iterator[InternalRow], HashedRelation) => Iterator[InternalRow]) {
 
+  require(numPartitions >= 2, s"numPartitions must be >= 2, got $numPartitions")
+  require(maxDepth >= 0, s"maxDepth must be >= 0, got $maxDepth")
+
   private val WRITE_BUFFER_SIZE: Int = 32 * 1024
   private val BASE_SEED: Int = 0x517cc1b7
+  // Conservative per-bucket heap overhead estimate (32KB write buffer + codec/serializer buffer).
+  private val ESTIMATED_WRITER_OVERHEAD_BYTES: Long = 128L * 1024
+  private val DEFAULT_SMJ_BUFFER_BYTES_THRESHOLD: Long = 64L * 1024 * 1024
+  private val MIN_SMJ_BUFFER_BYTES_THRESHOLD: Long = 1L * 1024 * 1024
 
   private val buildSchema: StructType = DataTypeUtils.fromAttributes(buildOutput)
   private val streamSchema: StructType = DataTypeUtils.fromAttributes(streamedOutput)
@@ -87,6 +94,7 @@ private[joins] class SpillableShuffledHashJoinExecutor(
   private val streamNumFields: Int = streamedOutput.length
   private val keyTypes: Seq[DataType] = buildBoundKeys.map(_.dataType)
   private val keysOrderable: Boolean = keyTypes.forall(RowOrdering.isOrderable)
+  private val hasResidualCondition: Boolean = condition.isDefined
 
   private val probeSideIsOuter: Boolean = joinType match {
     case FullOuter => true
@@ -108,10 +116,14 @@ private[joins] class SpillableShuffledHashJoinExecutor(
     case None => (_: InternalRow) => true
   }
 
-  private val trackedTempFiles = new ArrayBuffer[File]()
+  private val trackedTempFiles = new HashSet[File]()
   private val openStreams = new HashSet[Closeable]()
   private val openRelations = new HashSet[HashedRelation]()
   private val openSorters = new HashSet[UnsafeExternalRowSorter]()
+  private val openArrays = new HashSet[ExternalAppendOnlyUnsafeRowArray]()
+
+  private[joins] def trackedOpenArrayCount: Int = openArrays.size
+  private[joins] def trackedOpenStreamCount: Int = openStreams.size
 
   def execute(
       streamIter: Iterator[InternalRow],
@@ -132,6 +144,14 @@ private[joins] class SpillableShuffledHashJoinExecutor(
       }
     }
     openRelations.clear()
+    openArrays.foreach { a =>
+      try {
+        a.clear()
+      } catch {
+        case NonFatal(_) =>
+      }
+    }
+    openArrays.clear()
     openSorters.foreach { s =>
       try {
         s.cleanupResources()
@@ -148,13 +168,15 @@ private[joins] class SpillableShuffledHashJoinExecutor(
       }
     }
     openStreams.clear()
-    trackedTempFiles.foreach(deleteFile)
+    trackedTempFiles.toList.foreach(deleteFile)
     trackedTempFiles.clear()
   }
 
   private def deleteFile(file: File): Unit = {
-    if (file != null && file.exists()) {
-      file.delete()
+    if (file != null) {
+      if (!file.exists() || file.delete()) {
+        trackedTempFiles -= file
+      }
     }
   }
 
@@ -185,11 +207,30 @@ private[joins] class SpillableShuffledHashJoinExecutor(
     case BuildRight => joinRow(sRow, bRow)
   }
 
-  private def bucketFor(key: UnsafeRow, depth: Int): Int = {
+  /**
+   * Computes a bounded, deterministic fan-out for Grace Hash Join at the given recursion depth.
+   * Decays fan-out at deeper levels and bounds it against configured memoryThreshold so concurrent
+   * DiskBlockObjectWriter buffers cannot exhaust JVM heap under tight memory.
+   */
+  private[joins] def computeFanOut(depth: Int): Int = {
+    val depthDecayed =
+      if (depth <= 0) numPartitions else math.max(2, numPartitions >> math.min(depth, 30))
+    val memoryBounded =
+      if (memoryThreshold > 0) {
+        math.max(
+          2,
+          math.min(numPartitions.toLong, memoryThreshold / ESTIMATED_WRITER_OVERHEAD_BYTES).toInt)
+      } else {
+        numPartitions
+      }
+    math.max(2, math.min(depthDecayed, memoryBounded))
+  }
+
+  private def bucketFor(key: UnsafeRow, depth: Int, fanOut: Int): Int = {
     val seed = BASE_SEED + depth * 0x9e3779b9
     val hash = Murmur3_x86_32.hashUnsafeBytes2(
       key.getBaseObject, key.getBaseOffset, key.getSizeInBytes, seed)
-    (hash & 0x7fffffff) % numPartitions
+    (hash & 0x7fffffff) % fanOut
   }
 
   private def toUnsafeRow(row: InternalRow, proj: UnsafeProjection): UnsafeRow = row match {
@@ -269,7 +310,11 @@ private[joins] class SpillableShuffledHashJoinExecutor(
       }
     } catch {
       case t: Throwable =>
-        binaryMap.free()
+        try {
+          binaryMap.free()
+        } catch {
+          case NonFatal(suppressed) => t.addSuppressed(suppressed)
+        }
         throw t
     }
 
@@ -318,25 +363,89 @@ private[joins] class SpillableShuffledHashJoinExecutor(
     new BucketWriter(blockId, file, writer, writeMetrics)
   }
 
-  private def readBucket(bucket: SpillBucket, numFields: Int): Iterator[UnsafeRow] = {
-    if (bucket == null || bucket.rowCount == 0 || !bucket.file.exists()) {
+  private[joins] def readBucket(bucket: SpillBucket, numFields: Int): Iterator[UnsafeRow] = {
+    if (bucket == null || bucket.rowCount == 0) {
       return Iterator.empty
+    }
+    if (!bucket.file.exists()) {
+      throw new IOException(
+        s"Spill bucket file missing: ${bucket.file} (expected ${bucket.rowCount} rows)")
     }
     val blockManager = SparkEnv.get.blockManager
     val serializer = new UnsafeRowSerializer(numFields).newInstance()
     val rawStream = new BufferedInputStream(new FileInputStream(bucket.file), WRITE_BUFFER_SIZE)
-    val wrapped = blockManager.serializerManager.wrapStream(bucket.blockId, rawStream)
-    val deserStream = serializer.deserializeStream(wrapped)
+    var activeStream: InputStream = rawStream
+    val deserStream = try {
+      val wrapped = blockManager.serializerManager.wrapStream(bucket.blockId, rawStream)
+      activeStream = wrapped
+      serializer.deserializeStream(wrapped)
+    } catch {
+      case t: Throwable =>
+        try {
+          activeStream.close()
+        } catch {
+          case NonFatal(suppressed) => t.addSuppressed(suppressed)
+        } finally {
+          deleteFile(bucket.file)
+        }
+        throw t
+    }
     openStreams += deserStream
-    val rowIter = deserStream.asKeyValueIterator.map(_._2.asInstanceOf[UnsafeRow])
-    withOnExhausted(rowIter) { () =>
-      openStreams -= deserStream
-      try {
-        deserStream.close()
-      } finally {
-        deleteFile(bucket.file)
+    var streamClosed = false
+    def closeBucketStream(primaryErr: Throwable = null): Unit = {
+      if (!streamClosed) {
+        streamClosed = true
+        openStreams -= deserStream
+        try {
+          deserStream.close()
+        } catch {
+          case NonFatal(suppressed) if primaryErr != null =>
+            primaryErr.addSuppressed(suppressed)
+        } finally {
+          deleteFile(bucket.file)
+        }
       }
     }
+    var rowsRead = 0L
+    val baseIter = try {
+      deserStream.asKeyValueIterator.map { kv =>
+        rowsRead += 1L
+        kv._2.asInstanceOf[UnsafeRow]
+      }
+    } catch {
+      case t: Throwable =>
+        closeBucketStream(t)
+        throw t
+    }
+    val checkedIter = new Iterator[UnsafeRow] {
+      override def hasNext: Boolean = {
+        val more = try {
+          baseIter.hasNext
+        } catch {
+          case t: Throwable =>
+            closeBucketStream(t)
+            throw t
+        }
+        if (!more && rowsRead != bucket.rowCount) {
+          val ioe = new IOException(
+            s"Spill bucket truncated: ${bucket.file} (read $rowsRead rows, " +
+              s"expected ${bucket.rowCount})")
+          closeBucketStream(ioe)
+          throw ioe
+        }
+        more
+      }
+      override def next(): UnsafeRow = {
+        try {
+          baseIter.next()
+        } catch {
+          case t: Throwable =>
+            closeBucketStream(t)
+            throw t
+        }
+      }
+    }
+    withOnExhausted(checkedIter)(() => closeBucketStream())
   }
 
   private def finishWriters(
@@ -358,60 +467,86 @@ private[joins] class SpillableShuffledHashJoinExecutor(
       buildIter: Iterator[InternalRow],
       streamIter: Iterator[InternalRow],
       depth: Int): Iterator[InternalRow] = {
-    val buildToUnsafe = UnsafeProjection.create(buildSchema)
-    val streamToUnsafe = UnsafeProjection.create(streamSchema)
-    val buildKeyGen = UnsafeProjection.create(buildBoundKeys)
-    val streamKeyGen = UnsafeProjection.create(streamBoundKeys)
+    val fanOut = computeFanOut(depth)
+    val (buildBuckets, nullBuildBucket, streamToUnsafe, streamKeyGen) = try {
+      val buildToUnsafe = UnsafeProjection.create(buildSchema)
+      val streamToUnsafe = UnsafeProjection.create(streamSchema)
+      val buildKeyGen = UnsafeProjection.create(buildBoundKeys)
+      val streamKeyGen = UnsafeProjection.create(streamBoundKeys)
 
-    val buildWriters = new Array[BucketWriter](numPartitions)
-    var nullBuildWriter: BucketWriter = null
-    val (buildBuckets, nullBuildBucket) = try {
-      val mapBytes = binaryMap.getTotalMemoryConsumption
-      drainBuildRows(binaryMap, pendingBuildRow, buildIter, buildToUnsafe) { row =>
-        val key = buildKeyGen(row)
-        if (key.anyNull) {
-          if (allowsNullKey) {
-            if (nullBuildWriter == null) nullBuildWriter = openBucketWriter(buildNumFields)
-            nullBuildWriter.write(row)
+      val buildWriters = new Array[BucketWriter](fanOut)
+      var nullBuildWriter: BucketWriter = null
+      val (bBuckets, nullBBucket) = try {
+        val mapBytes = binaryMap.getTotalMemoryConsumption
+        drainBuildRows(binaryMap, pendingBuildRow, buildIter, buildToUnsafe) { row =>
+          val key = buildKeyGen(row)
+          if (key.anyNull) {
+            if (allowsNullKey) {
+              if (nullBuildWriter == null) nullBuildWriter = openBucketWriter(buildNumFields)
+              nullBuildWriter.write(row)
+            }
+          } else {
+            val b = bucketFor(key, depth, fanOut)
+            if (buildWriters(b) == null) buildWriters(b) = openBucketWriter(buildNumFields)
+            buildWriters(b).write(row)
           }
-        } else {
-          val b = bucketFor(key, depth)
-          if (buildWriters(b) == null) buildWriters(b) = openBucketWriter(buildNumFields)
-          buildWriters(b).write(row)
         }
+        val tc = TaskContext.get()
+        if (tc != null) {
+          tc.taskMetrics().incMemoryBytesSpilled(mapBytes)
+        }
+        finishWriters(buildWriters, nullBuildWriter)
+      } catch {
+        case t: Throwable =>
+          revertWriters(buildWriters, nullBuildWriter)
+          throw t
       }
-      val tc = TaskContext.get()
-      if (tc != null) {
-        tc.taskMetrics().incMemoryBytesSpilled(mapBytes)
-      }
-      finishWriters(buildWriters, nullBuildWriter)
+      (bBuckets, nullBBucket, streamToUnsafe, streamKeyGen)
     } catch {
       case t: Throwable =>
-        revertWriters(buildWriters, nullBuildWriter)
+        try {
+          binaryMap.free()
+        } catch {
+          case NonFatal(suppressed) => t.addSuppressed(suppressed)
+        }
         throw t
     }
 
-    val probeWriters = new Array[BucketWriter](numPartitions)
-    var nullProbeWriter: BucketWriter = null
-    val (probeBuckets, nullProbeBucket) = try {
+    val probeWriters = new Array[BucketWriter](fanOut)
+    var unmatchedProbeWriter: BucketWriter = null
+    val (probeBuckets, unmatchedProbeBucket) = try {
       while (streamIter.hasNext) {
         val row = toUnsafeRow(streamIter.next(), streamToUnsafe)
         val key = streamKeyGen(row)
         if (key.anyNull) {
           if (probeSideNeedsNullKeyRows) {
-            if (nullProbeWriter == null) nullProbeWriter = openBucketWriter(streamNumFields)
-            nullProbeWriter.write(row)
+            if (unmatchedProbeWriter == null) {
+              unmatchedProbeWriter = openBucketWriter(streamNumFields)
+            }
+            unmatchedProbeWriter.write(row)
           }
         } else {
-          val b = bucketFor(key, depth)
-          if (probeWriters(b) == null) probeWriters(b) = openBucketWriter(streamNumFields)
-          probeWriters(b).write(row)
+          val b = bucketFor(key, depth, fanOut)
+          val bBucket = buildBuckets(b)
+          if (bBucket == null || bBucket.rowCount == 0) {
+            // Skip spilling probe rows whose build bucket is empty: drop immediately when
+            // unmatched probe rows are not emitted, or coalesce into the single unmatched writer.
+            if (probeSideNeedsNullKeyRows) {
+              if (unmatchedProbeWriter == null) {
+                unmatchedProbeWriter = openBucketWriter(streamNumFields)
+              }
+              unmatchedProbeWriter.write(row)
+            }
+          } else {
+            if (probeWriters(b) == null) probeWriters(b) = openBucketWriter(streamNumFields)
+            probeWriters(b).write(row)
+          }
         }
       }
-      finishWriters(probeWriters, nullProbeWriter)
+      finishWriters(probeWriters, unmatchedProbeWriter)
     } catch {
       case t: Throwable =>
-        revertWriters(probeWriters, nullProbeWriter)
+        revertWriters(probeWriters, unmatchedProbeWriter)
         throw t
     }
 
@@ -422,15 +557,15 @@ private[joins] class SpillableShuffledHashJoinExecutor(
       } else {
         Iterator.empty
       }
-    val nullProbeIter =
-      if (nullProbeBucket != null) {
+    val unmatchedProbeIter =
+      if (unmatchedProbeBucket != null) {
         Iterator.single(()).flatMap(_ =>
-          emitUnmatchedProbeRows(readBucket(nullProbeBucket, streamNumFields)))
+          emitUnmatchedProbeRows(readBucket(unmatchedProbeBucket, streamNumFields)))
       } else {
         Iterator.empty
       }
 
-    val bucketIters = (0 until numPartitions).iterator.flatMap { b =>
+    val bucketIters = (0 until fanOut).iterator.flatMap { b =>
       val bBucket = buildBuckets(b)
       val pBucket = probeBuckets(b)
       val bEmpty = bBucket == null || bBucket.rowCount == 0
@@ -459,7 +594,7 @@ private[joins] class SpillableShuffledHashJoinExecutor(
       }
     }
 
-    nullBuildIter ++ nullProbeIter ++ bucketIters
+    nullBuildIter ++ unmatchedProbeIter ++ bucketIters
   }
 
   private def finishBucket(w: BucketWriter): SpillBucket = {
@@ -515,23 +650,34 @@ private[joins] class SpillableShuffledHashJoinExecutor(
       pendingBuildRow: UnsafeRow,
       buildIter: Iterator[InternalRow],
       streamIter: Iterator[InternalRow]): Iterator[InternalRow] = {
-    val buildToUnsafe = UnsafeProjection.create(buildSchema)
-    val streamToUnsafe = UnsafeProjection.create(streamSchema)
+    val (spilledBuildBucket, streamToUnsafe) = try {
+      val buildToUnsafe = UnsafeProjection.create(buildSchema)
+      val streamToUnsafe = UnsafeProjection.create(streamSchema)
 
-    // Drain and free binaryMap to a temp disk bucket BEFORE constructing external sorters so
-    // the sorters do not OOM while binaryMap still holds execution memory.
-    val spillWriter = openBucketWriter(buildNumFields)
-    val spilledBuildBucket = try {
-      val mapBytes = binaryMap.getTotalMemoryConsumption
-      drainBuildRows(binaryMap, pendingBuildRow, buildIter, buildToUnsafe)(spillWriter.write)
-      val tc = TaskContext.get()
-      if (tc != null) {
-        tc.taskMetrics().incMemoryBytesSpilled(mapBytes)
+      // Drain and free binaryMap to a temp disk bucket BEFORE constructing external sorters so
+      // the sorters do not OOM while binaryMap still holds execution memory.
+      val spillWriter = openBucketWriter(buildNumFields)
+      val bucket = try {
+        val mapBytes = binaryMap.getTotalMemoryConsumption
+        drainBuildRows(binaryMap, pendingBuildRow, buildIter, buildToUnsafe)(spillWriter.write)
+        val tc = TaskContext.get()
+        if (tc != null) {
+          tc.taskMetrics().incMemoryBytesSpilled(mapBytes)
+        }
+        finishBucket(spillWriter)
+      } catch {
+        case t: Throwable =>
+          spillWriter.revertQuietly()
+          throw t
       }
-      finishBucket(spillWriter)
+      (bucket, streamToUnsafe)
     } catch {
       case t: Throwable =>
-        spillWriter.revertQuietly()
+        try {
+          binaryMap.free()
+        } catch {
+          case NonFatal(suppressed) => t.addSuppressed(suppressed)
+        }
         throw t
     }
 
@@ -551,10 +697,17 @@ private[joins] class SpillableShuffledHashJoinExecutor(
     val sortedStream = streamSorter.sort()
 
     val cleanupSorters = () => {
-      openSorters -= buildSorter
-      openSorters -= streamSorter
-      buildSorter.cleanupResources()
-      streamSorter.cleanupResources()
+      var firstErr: Throwable = null
+      for (sorter <- Seq(buildSorter, streamSorter)) {
+        try {
+          sorter.cleanupResources()
+          openSorters -= sorter
+        } catch {
+          case t: Throwable =>
+            if (firstErr == null) firstErr = t else firstErr.addSuppressed(t)
+        }
+      }
+      if (firstErr != null) throw firstErr
     }
 
     val keyOrdering = RowOrdering.create(
@@ -597,8 +750,10 @@ private[joins] class SpillableShuffledHashJoinExecutor(
 
   /**
    * Streaming sort-merge join over sorted `(buildIter, streamIter)` supporting all join types,
-   * nullable keys, and non-equi conditions. Uses [[ExternalAppendOnlyUnsafeRowArray]] for
-   * buffering build-side key groups and streams output rows one at a time in O(1) heap memory.
+   * nullable keys, and non-equi conditions. Uses [[ExternalAppendOnlyUnsafeRowArray]] with
+   * bounded byte thresholds for buffering build-side key groups. For equi-only joins, outer-build
+   * match tracking uses a single group-level boolean; residual conditions track per-row matches
+   * via a lazy [[BitSet]].
    */
   private def mergeSortedIterators(
       sortedBuild: Iterator[InternalRow],
@@ -634,15 +789,27 @@ private[joins] class SpillableShuffledHashJoinExecutor(
     var curBuild: UnsafeRow = nextRow(sortedBuild)
     var curStream: UnsafeRow = nextRow(sortedStream)
 
+    val smjBufferBytesThreshold =
+      if (memoryThreshold > 0) {
+        math.min(
+          DEFAULT_SMJ_BUFFER_BYTES_THRESHOLD,
+          math.max(MIN_SMJ_BUFFER_BYTES_THRESHOLD, memoryThreshold))
+      } else {
+        DEFAULT_SMJ_BUFFER_BYTES_THRESHOLD
+      }
     val buildGroup = new ExternalAppendOnlyUnsafeRowArray(
       numRowsInMemoryBufferThreshold = smjInMemoryThreshold,
-      sizeInBytesInMemoryBufferThreshold = Long.MaxValue,
+      sizeInBytesInMemoryBufferThreshold = smjBufferBytesThreshold,
       numRowsSpillThreshold = smjSpillThreshold,
       sizeInBytesSpillThreshold = Long.MaxValue)
-    val matchedBuildBits = new BitSet()
+    openArrays += buildGroup
+    // Only allocate a per-row BitSet when outer build tracking must handle residual conditions.
+    val matchedBuildBits: BitSet =
+      if (allowsNullKey && hasResidualCondition) new BitSet() else null
 
     // Streaming state for an active matching key group.
     var activeKey: UnsafeRow = null
+    var activeGroupMatched: Boolean = false
     var activeStreamRow: UnsafeRow = null
     var activeStreamMatched: Boolean = false
     var activeBuildIter: Iterator[UnsafeRow] = null
@@ -670,14 +837,17 @@ private[joins] class SpillableShuffledHashJoinExecutor(
             val b = unmatchedBuildIter.next()
             val idx = unmatchedBuildIdx
             unmatchedBuildIdx += 1
-            if (!matchedBuildBits.get(idx)) {
+            val isMatched =
+              if (matchedBuildBits != null) matchedBuildBits.get(idx) else activeGroupMatched
+            if (!isMatched) {
               return combine(b, streamNullRow)
             }
           }
           unmatchedBuildIter = null
           activeKey = null
+          activeGroupMatched = false
           buildGroup.clear()
-          matchedBuildBits.clear()
+          if (matchedBuildBits != null) matchedBuildBits.clear()
         }
 
         // Phase 1a: continue probing activeStreamRow against buildGroup.
@@ -690,7 +860,11 @@ private[joins] class SpillableShuffledHashJoinExecutor(
             if (boundCondition(cand)) {
               activeStreamMatched = true
               if (allowsNullKey) {
-                matchedBuildBits.set(idx)
+                if (matchedBuildBits != null) {
+                  matchedBuildBits.set(idx)
+                } else {
+                  activeGroupMatched = true
+                }
               }
               joinType match {
                 case LeftSemi =>
@@ -732,11 +906,12 @@ private[joins] class SpillableShuffledHashJoinExecutor(
             activeStreamMatched = false
             activeBuildIter = buildGroup.generateIterator()
             activeBuildIdx = 0
-          } else if (allowsNullKey) {
+          } else if (allowsNullKey && (matchedBuildBits != null || !activeGroupMatched)) {
             unmatchedBuildIter = buildGroup.generateIterator()
             unmatchedBuildIdx = 0
           } else {
             activeKey = null
+            activeGroupMatched = false
             buildGroup.clear()
           }
         } else if (curBuild == null && curStream == null) {
@@ -767,7 +942,8 @@ private[joins] class SpillableShuffledHashJoinExecutor(
               if (out != null) return out
             } else {
               buildGroup.clear()
-              matchedBuildBits.clear()
+              activeGroupMatched = false
+              if (matchedBuildBits != null) matchedBuildBits.clear()
               while (curBuild != null && {
                 val nextBKey = buildKeyGen(curBuild)
                 !nextBKey.anyNull && keyOrdering.compare(bKey, nextBKey) == 0
@@ -791,9 +967,21 @@ private[joins] class SpillableShuffledHashJoinExecutor(
       private def closeAll(): Unit = {
         if (!closed) {
           closed = true
-          buildGroup.clear()
-          matchedBuildBits.clear()
-          onClose()
+          var firstErr: Throwable = null
+          try {
+            buildGroup.clear()
+            openArrays -= buildGroup
+          } catch {
+            case t: Throwable => firstErr = t
+          }
+          if (matchedBuildBits != null) matchedBuildBits.clear()
+          try {
+            onClose()
+          } catch {
+            case t: Throwable =>
+              if (firstErr == null) firstErr = t else firstErr.addSuppressed(t)
+          }
+          if (firstErr != null) throw firstErr
         }
       }
 
@@ -844,7 +1032,11 @@ private[joins] final class BucketWriter(
       writer.close()
     } catch {
       case t: Throwable =>
-        writer.revertPartialWritesAndClose()
+        try {
+          writer.revertPartialWritesAndClose()
+        } catch {
+          case NonFatal(suppressed) => t.addSuppressed(suppressed)
+        }
         throw t
     }
     new SpillBucket(blockId, file, count, writeMetrics.bytesWritten)
