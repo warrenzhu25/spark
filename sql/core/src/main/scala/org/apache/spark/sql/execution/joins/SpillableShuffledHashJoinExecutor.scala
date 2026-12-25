@@ -31,12 +31,95 @@ import org.apache.spark.sql.catalyst.expressions.{Ascending, Attribute, BoundRef
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.execution.{ExternalAppendOnlyUnsafeRowArray, SortPrefixUtils, UnsafeExternalRowSorter, UnsafeRowSerializer}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.types.{DataType, StructType}
 import org.apache.spark.storage.{DiskBlockObjectWriter, TempLocalBlockId}
 import org.apache.spark.unsafe.hash.Murmur3_x86_32
 import org.apache.spark.unsafe.map.BytesToBytesMap
+
+/**
+ * Result of [[SpillableShuffledHashJoinExecutor.tryBuildInMemory]].
+ */
+private[joins] sealed trait SpillableBuildResult {
+  def isSpilled: Boolean
+  def hashedRelation: HashedRelation
+}
+
+private[joins] object SpillableBuildResult {
+  final case class InMemory(hashedRelation: HashedRelation) extends SpillableBuildResult {
+    override def isSpilled: Boolean = false
+  }
+
+  final case class Spilled(
+      binaryMap: BytesToBytesMap,
+      pendingBuildRow: UnsafeRow) extends SpillableBuildResult {
+    override def isSpilled: Boolean = true
+    override def hashedRelation: HashedRelation = null
+  }
+}
+
+/**
+ * Serializable, plan-free factory referenced by generated Whole-Stage Codegen classes to
+ * instantiate [[SpillableShuffledHashJoinExecutor]] on executors without capturing a
+ * [[org.apache.spark.sql.execution.SparkPlan]].
+ *
+ * All expressions passed here must already have scalar subqueries replaced with literals via
+ * `ExecScalarSubquery.replaceWithLiterals`.
+ */
+private[joins] class SpillableShuffledHashJoinExecutorFactory(
+    joinType: JoinType,
+    buildSide: BuildSide,
+    buildBoundKeys: Vector[Expression],
+    streamBoundKeys: Vector[Expression],
+    buildOutput: Vector[Attribute],
+    streamedOutput: Vector[Attribute],
+    output: Vector[Attribute],
+    condition: Option[Expression],
+    streamedOnlyCondition: Option[Expression],
+    restCondition: Option[Expression],
+    allowsNullKey: Boolean,
+    ignoresDuplicatedKey: Boolean,
+    numPartitions: Int,
+    maxDepth: Int,
+    memoryThreshold: Long,
+    smjInMemoryThreshold: Int,
+    smjSpillThreshold: Int,
+    buildTime: SQLMetric,
+    buildDataSize: SQLMetric,
+    numOutputRows: SQLMetric,
+    spillSize: SQLMetric,
+    spilledBuckets: SQLMetric,
+    smjFallbackBuckets: SQLMetric) extends Serializable {
+
+  def create(): SpillableShuffledHashJoinExecutor = {
+    new SpillableShuffledHashJoinExecutor(
+      joinType = joinType,
+      buildSide = buildSide,
+      buildBoundKeys = buildBoundKeys,
+      streamBoundKeys = streamBoundKeys,
+      buildOutput = buildOutput,
+      streamedOutput = streamedOutput,
+      output = output,
+      condition = condition,
+      streamedOnlyCondition = streamedOnlyCondition,
+      restCondition = restCondition,
+      allowsNullKey = allowsNullKey,
+      ignoresDuplicatedKey = ignoresDuplicatedKey,
+      numPartitions = numPartitions,
+      maxDepth = maxDepth,
+      memoryThreshold = memoryThreshold,
+      smjInMemoryThreshold = smjInMemoryThreshold,
+      smjSpillThreshold = smjSpillThreshold,
+      buildTime = buildTime,
+      buildDataSize = buildDataSize,
+      numOutputRows = numOutputRows,
+      spillSize = spillSize,
+      spilledBuckets = spilledBuckets,
+      smjFallbackBuckets = smjFallbackBuckets)
+  }
+}
 
 /**
  * Grace Hash Join spill executor for [[ShuffledHashJoinExec]] with automatic external
@@ -63,6 +146,8 @@ private[joins] class SpillableShuffledHashJoinExecutor(
     streamedOutput: Seq[Attribute],
     output: Seq[Attribute],
     condition: Option[Expression],
+    streamedOnlyCondition: Option[Expression],
+    restCondition: Option[Expression],
     allowsNullKey: Boolean,
     ignoresDuplicatedKey: Boolean,
     numPartitions: Int,
@@ -75,8 +160,7 @@ private[joins] class SpillableShuffledHashJoinExecutor(
     numOutputRows: SQLMetric,
     spillSize: SQLMetric,
     spilledBuckets: SQLMetric,
-    smjFallbackBuckets: SQLMetric,
-    inMemoryJoinFn: (Iterator[InternalRow], HashedRelation) => Iterator[InternalRow]) {
+    smjFallbackBuckets: SQLMetric) {
 
   require(numPartitions >= 2, s"numPartitions must be >= 2, got $numPartitions")
   require(maxDepth >= 0, s"maxDepth must be >= 0, got $maxDepth")
@@ -99,6 +183,7 @@ private[joins] class SpillableShuffledHashJoinExecutor(
   private val probeSideIsOuter: Boolean = joinType match {
     case FullOuter => true
     case LeftOuter if buildSide == BuildRight => true
+    case LeftSingle if buildSide == BuildRight => true
     case RightOuter if buildSide == BuildLeft => true
     case _ => false
   }
@@ -118,24 +203,88 @@ private[joins] class SpillableShuffledHashJoinExecutor(
 
   private val trackedTempFiles = new HashSet[File]()
   private val openStreams = new HashSet[Closeable]()
+  private val openMaps = new HashSet[BytesToBytesMap]()
   private val openRelations = new HashSet[HashedRelation]()
   private val openSorters = new HashSet[UnsafeExternalRowSorter]()
   private val openArrays = new HashSet[ExternalAppendOnlyUnsafeRowArray]()
+  private var cleanupRegistered = false
 
   private[joins] def trackedOpenArrayCount: Int = openArrays.size
   private[joins] def trackedOpenStreamCount: Int = openStreams.size
 
+  private def ensureCleanupRegistered(): Unit = {
+    if (!cleanupRegistered) {
+      val tc = TaskContext.get()
+      if (tc != null) {
+        tc.addTaskCompletionListener[Unit](_ => cleanupAllResources())
+        cleanupRegistered = true
+      }
+    }
+  }
+
   def execute(
       streamIter: Iterator[InternalRow],
       buildIter: Iterator[InternalRow]): Iterator[InternalRow] = {
-    val tc = TaskContext.get()
-    if (tc != null) {
-      tc.addTaskCompletionListener[Unit](_ => cleanupAllResources())
-    }
+    ensureCleanupRegistered()
     executeRecursive(streamIter, buildIter, depth = 0)
   }
 
+  def close(): Unit = cleanupAllResources()
+
+  private def freeMap(map: BytesToBytesMap): Unit = {
+    if (openMaps.remove(map)) {
+      map.free()
+    }
+  }
+
+  def closeRelation(relation: HashedRelation): Unit = {
+    if (relation != null) {
+      openRelations -= relation
+      relation.close()
+    }
+  }
+
+  private def runInMemoryProbe(
+      streamIter: Iterator[InternalRow],
+      hashed: HashedRelation): Iterator[InternalRow] = {
+    if (allowsNullKey) {
+      ShuffledHashJoinExec.buildSideOrFullOuterJoin(
+        buildSide = buildSide,
+        streamBoundKeys = streamBoundKeys,
+        buildOutput = buildOutput,
+        streamedOutput = streamedOutput,
+        output = output,
+        condition = condition,
+        streamIter = streamIter,
+        hashedRelation = hashed,
+        numOutputRows = numOutputRows,
+        buildDataSize = buildDataSize,
+        isFullOuterJoin = joinType == FullOuter)
+    } else {
+      HashJoin.probeInMemory(
+        joinType = joinType,
+        streamedBoundKeys = streamBoundKeys,
+        buildOutput = buildOutput,
+        streamedOutput = streamedOutput,
+        output = output,
+        condition = condition,
+        streamedOnlyCondition = streamedOnlyCondition,
+        restCondition = restCondition,
+        streamedIter = streamIter,
+        hashed = hashed,
+        numOutputRows = numOutputRows)
+    }
+  }
+
   private def cleanupAllResources(): Unit = {
+    openMaps.foreach { m =>
+      try {
+        m.free()
+      } catch {
+        case NonFatal(_) => // best-effort free on task completion
+      }
+    }
+    openMaps.clear()
     openRelations.foreach { r =>
       try {
         r.close()
@@ -252,7 +401,7 @@ private[joins] class SpillableShuffledHashJoinExecutor(
         consume(valRow)
       }
     } finally {
-      binaryMap.free()
+      freeMap(binaryMap)
     }
     if (pendingBuildRow != null) {
       consume(pendingBuildRow)
@@ -262,10 +411,12 @@ private[joins] class SpillableShuffledHashJoinExecutor(
     }
   }
 
-  private def executeRecursive(
-      streamIter: Iterator[InternalRow],
-      buildIter: Iterator[InternalRow],
-      depth: Int): Iterator[InternalRow] = {
+  /**
+   * Attempts to build the entire build side in memory up to `memoryThreshold` (or task memory
+   * exhaustion). Used by both Whole-Stage Codegen dynamic fallback and `executeRecursive`.
+   */
+  def tryBuildInMemory(buildIter: Iterator[InternalRow]): SpillableBuildResult = {
+    ensureCleanupRegistered()
     val startNs = System.nanoTime()
     val tc = TaskContext.get()
     val taskMemoryManager = tc.taskMemoryManager()
@@ -283,6 +434,7 @@ private[joins] class SpillableShuffledHashJoinExecutor(
       1024,
       pageSizeBytes,
       initialPageBytes)
+    openMaps += binaryMap
 
     val buildToUnsafe = UnsafeProjection.create(buildSchema)
     val buildKeyGen = UnsafeProjection.create(buildBoundKeys)
@@ -311,7 +463,7 @@ private[joins] class SpillableShuffledHashJoinExecutor(
     } catch {
       case t: Throwable =>
         try {
-          binaryMap.free()
+          freeMap(binaryMap)
         } catch {
           case NonFatal(suppressed) => t.addSuppressed(suppressed)
         }
@@ -323,33 +475,65 @@ private[joins] class SpillableShuffledHashJoinExecutor(
       buildDataSize += binaryMap.getTotalMemoryConsumption
       val hashed: HashedRelation =
         if (binaryMap.numValues() == 0 && !allowsNullKey) {
-          binaryMap.free()
+          freeMap(binaryMap)
           EmptyHashedRelation
         } else {
           val rel = new UnsafeHashedRelation(buildBoundKeys.size, buildNumFields, binaryMap)
+          openMaps -= binaryMap
           openRelations += rel
           rel
         }
-      return withOnExhausted(inMemoryJoinFn(streamIter, hashed)) { () =>
-        openRelations -= hashed
-        hashed.close()
-      }
+      SpillableBuildResult.InMemory(hashed)
+    } else {
+      SpillableBuildResult.Spilled(binaryMap, pendingBuildRow)
+    }
+  }
+
+  /**
+   * Completes a spilled build via Grace Hash Join or external SMJ fallback. Always frees
+   * `spilled.binaryMap` before returning the output iterator (either eagerly during spill drain
+   * or on error).
+   */
+  def finishSpill(
+      buildResult: SpillableBuildResult,
+      streamIter: Iterator[InternalRow],
+      remainingBuildIter: Iterator[InternalRow],
+      depth: Int = 0): Iterator[InternalRow] = {
+    val (binaryMap, pendingBuildRow) = buildResult match {
+      case SpillableBuildResult.Spilled(map, pending) => (map, pending)
+      case other =>
+        throw new IllegalArgumentException(
+          s"Expected SpillableBuildResult.Spilled, got ${other.getClass.getSimpleName}")
     }
 
-    // Spill triggered! Either recurse via Grace Hash Join or fall back to external SMJ.
     if (depth >= maxDepth) {
       if (!keysOrderable) {
-        binaryMap.free()
+        freeMap(binaryMap)
         throw new IllegalStateException(
           "ShuffledHashJoin spill exceeded maxDepth for non-orderable join keys " +
             s"(${keyTypes.mkString(", ")}), which cannot fall back to external SortMergeJoin.")
       }
       smjFallbackBuckets += 1
-      return executeExternalSmjFallback(binaryMap, pendingBuildRow, buildIter, streamIter)
+      return executeExternalSmjFallback(
+        binaryMap, pendingBuildRow, remainingBuildIter, streamIter)
     }
 
     spilledBuckets += 1
-    executeGraceSpill(binaryMap, pendingBuildRow, buildIter, streamIter, depth)
+    executeGraceSpill(binaryMap, pendingBuildRow, remainingBuildIter, streamIter, depth)
+  }
+
+  private def executeRecursive(
+      streamIter: Iterator[InternalRow],
+      buildIter: Iterator[InternalRow],
+      depth: Int): Iterator[InternalRow] = {
+    tryBuildInMemory(buildIter) match {
+      case SpillableBuildResult.InMemory(hashed) =>
+        withOnExhausted(runInMemoryProbe(streamIter, hashed)) { () =>
+          closeRelation(hashed)
+        }
+      case spilled: SpillableBuildResult.Spilled =>
+        finishSpill(spilled, streamIter, buildIter, depth)
+    }
   }
 
   private def openBucketWriter(numFields: Int): BucketWriter = {
@@ -505,7 +689,7 @@ private[joins] class SpillableShuffledHashJoinExecutor(
     } catch {
       case t: Throwable =>
         try {
-          binaryMap.free()
+          freeMap(binaryMap)
         } catch {
           case NonFatal(suppressed) => t.addSuppressed(suppressed)
         }
@@ -674,7 +858,7 @@ private[joins] class SpillableShuffledHashJoinExecutor(
     } catch {
       case t: Throwable =>
         try {
-          binaryMap.free()
+          freeMap(binaryMap)
         } catch {
           case NonFatal(suppressed) => t.addSuppressed(suppressed)
         }
@@ -858,6 +1042,9 @@ private[joins] class SpillableShuffledHashJoinExecutor(
             activeBuildIdx += 1
             val cand = combineRaw(joinRow, b, activeStreamRow)
             if (boundCondition(cand)) {
+              if (joinType == LeftSingle && activeStreamMatched) {
+                throw QueryExecutionErrors.scalarSubqueryReturnsMultipleRows()
+              }
               activeStreamMatched = true
               if (allowsNullKey) {
                 if (matchedBuildBits != null) {

@@ -475,7 +475,7 @@ class SpillableShuffledHashJoinSuite extends QueryTest
       }
       assert(joins.size == 1)
       assert(joins.head.outputOrdering.isEmpty)
-      assert(!joins.head.supportCodegen)
+      assert(joins.head.supportCodegen)
       checkAnswer(df, expected)
       assert(joins.head.metrics("spilledBuckets").value == 0L)
       assert(joins.head.metrics("smjFallbackBuckets").value > 0L)
@@ -602,6 +602,8 @@ class SpillableShuffledHashJoinSuite extends QueryTest
       streamedOutput = Seq(kAttr, pAttr),
       output = Seq(kAttr, pAttr, kAttr, pAttr),
       condition = None,
+      streamedOnlyCondition = None,
+      restCondition = None,
       allowsNullKey = true,
       ignoresDuplicatedKey = false,
       numPartitions = 4,
@@ -614,8 +616,7 @@ class SpillableShuffledHashJoinSuite extends QueryTest
       numOutputRows = m,
       spillSize = m,
       spilledBuckets = m,
-      smjFallbackBuckets = m,
-      inMemoryJoinFn = (_, _) => Iterator.empty)
+      smjFallbackBuckets = m)
     val pad = UTF8String.fromString("z" * 512)
     val buildRows = (0 until 50).iterator.map(_ => new GenericInternalRow(Array[Any](1, pad)))
     val probeRows = (0 until 50).iterator.map(_ => new GenericInternalRow(Array[Any](1, pad)))
@@ -715,6 +716,8 @@ class SpillableShuffledHashJoinSuite extends QueryTest
         streamedOutput = Seq(attr),
         output = Seq(attr, attr),
         condition = None,
+        streamedOnlyCondition = None,
+        restCondition = None,
         allowsNullKey = false,
         ignoresDuplicatedKey = false,
         numPartitions = numParts,
@@ -727,8 +730,7 @@ class SpillableShuffledHashJoinSuite extends QueryTest
         numOutputRows = m,
         spillSize = m,
         spilledBuckets = m,
-        smjFallbackBuckets = m,
-        inMemoryJoinFn = (_, _) => Iterator.empty)
+        smjFallbackBuckets = m)
 
     intercept[IllegalArgumentException](makeExec(1, 2, 0L))
     intercept[IllegalArgumentException](makeExec(0, 2, 0L))
@@ -800,5 +802,285 @@ class SpillableShuffledHashJoinSuite extends QueryTest
     // Empty bucket (rowCount == 0) is still safely treated as empty iterator.
     val emptyBucket = new SpillBucket(TempLocalBlockId(uid), missingFile, 0L, 0L)
     assert(execUnbounded.readBucket(emptyBucket, 1).isEmpty)
+  }
+
+  test("Whole-Stage Codegen dynamic fallback: single-build, packed keys, metrics, and HashAgg") {
+    import org.apache.spark.sql.execution.WholeStageCodegenExec
+
+    val build = (0 until 800).map { i =>
+      (i % 150, (i % 7).toShort, i.toLong, "b" * 128)
+    }.toDF("bk1", "bk2", "bv", "bpad")
+    val probe = (0 until 1200).map { i =>
+      (i % 200, (i % 7).toShort, i.toLong, "p" * 128)
+    }.toDF("pk1", "pk2", "pv", "ppad")
+    build.createOrReplaceTempView("cg_b")
+    probe.createOrReplaceTempView("cg_p")
+
+    // Test packed (Int, Short) -> Long key AND single Long key, with HashAggregate on top of SHJ
+    // and both no-spill and Grace spill under Whole-Stage Codegen ON vs OFF.
+    for (memThresh <- Seq("0", "32768")) {
+      for (jt <- Seq("INNER", "LEFT OUTER", "RIGHT OUTER", "FULL OUTER")) {
+        val sqlText =
+          s"SELECT /*+ SHUFFLE_HASH(b) */ count(*), sum(coalesce(p.pv, 0)), " +
+            s"sum(coalesce(length(b.bpad), 0)) " +
+            s"FROM cg_p p $jt JOIN cg_b b ON p.pk1 = b.bk1 AND p.pk2 = b.bk2 " +
+            s"AND (b.bv IS NULL OR p.pv IS NULL OR b.bv > p.pv % 100)"
+        val expected = withSQLConf(
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          SQLConf.PREFER_SORTMERGEJOIN.key -> "true",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+          SQLConf.SHUFFLED_HASH_JOIN_SPILL_ENABLED.key -> "false"
+        ) {
+          spark.sql(sqlText).collect()
+        }
+
+        withSQLConf(
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          SQLConf.PREFER_SORTMERGEJOIN.key -> "false",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+          SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+          SQLConf.SHUFFLED_HASH_JOIN_SPILL_ENABLED.key -> "true",
+          SQLConf.SHUFFLED_HASH_JOIN_SPILL_NUM_PARTITIONS.key -> "4",
+          SQLConf.SHUFFLED_HASH_JOIN_SPILL_MAX_DEPTH.key -> "2",
+          SQLConf.SHUFFLED_HASH_JOIN_SPILL_MEMORY_THRESHOLD.key -> memThresh
+        ) {
+          val df = spark.sql(sqlText)
+          val plan = df.queryExecution.executedPlan
+          val codegenStages = collect(plan) {
+            case w: WholeStageCodegenExec => w
+          }.filter { w =>
+            // Match only the WholeStageCodegenExec that directly owns ShuffledHashJoinExec
+            // (not an outer stage separated by an Exchange/InputAdapter).
+            def ownsShj(p: org.apache.spark.sql.execution.SparkPlan): Boolean = p match {
+              case _: ShuffledHashJoinExec => true
+              case _: org.apache.spark.sql.execution.InputAdapter => false
+              case other => other.children.exists(ownsShj)
+            }
+            ownsShj(w.child)
+          }
+          assert(codegenStages.size == 1, s"SHJ must be wrapped in WholeStageCodegenExec:\n$plan")
+          // Verify tryBuildInMemory is generated exactly once (no double build).
+          val (_, code) = codegenStages.head.doCodeGen()
+          val occurrences = "tryBuildInMemory".r.findAllIn(code.body).length
+          assert(occurrences == 1, s"Expected exactly 1 tryBuildInMemory call, got $occurrences")
+
+          checkAnswer(df, expected)
+          val shj = collect(plan) { case j: ShuffledHashJoinExec => j }.head
+          val totalRows = expected.head.getLong(0)
+          assert(shj.metrics("numOutputRows").value == totalRows,
+            s"numOutputRows mismatch (possible double count) for $jt memThresh=$memThresh")
+          if (memThresh == "0") {
+            assert(shj.metrics("spilledBuckets").value == 0L)
+          } else {
+            assert(shj.metrics("spilledBuckets").value > 0L)
+          }
+        }
+      }
+    }
+    // Also cover single LongType key, LEFT SEMI, LEFT ANTI, and empty build (EmptyHashedRelation).
+    for ((jt, emptyBuild) <- Seq(
+      ("INNER", false), ("LEFT SEMI", false), ("LEFT ANTI", false), ("INNER", true))) {
+      val bFilter = if (emptyBuild) " WHERE bk1 < 0" else ""
+      val sqlSingleLong =
+        s"SELECT /*+ SHUFFLE_HASH(b) */ count(*) FROM cg_p p $jt JOIN " +
+          s"(SELECT bv, bpad FROM cg_b$bFilter) b ON p.pv = b.bv"
+      val expected = withSQLConf(
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.PREFER_SORTMERGEJOIN.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        SQLConf.SHUFFLED_HASH_JOIN_SPILL_ENABLED.key -> "false"
+      ) {
+        spark.sql(sqlSingleLong).collect()
+      }
+      withSQLConf(
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.PREFER_SORTMERGEJOIN.key -> "false",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+        SQLConf.SHUFFLED_HASH_JOIN_SPILL_ENABLED.key -> "true",
+        SQLConf.SHUFFLED_HASH_JOIN_SPILL_MEMORY_THRESHOLD.key -> "0"
+      ) {
+        checkAnswer(spark.sql(sqlSingleLong), expected)
+      }
+    }
+  }
+
+  test("Whole-Stage Codegen dynamic fallback: fused LocalLimit stops early under spill") {
+    import org.apache.spark.sql.execution.LocalLimitExec
+
+    val build = (0 until 800).map(i => (i % 100, i, "x" * 256)).toDF("bk", "bv", "bpad")
+    val probe = (0 until 800).map(i => (i % 100, i, "y" * 256)).toDF("pk", "pv", "ppad")
+    build.createOrReplaceTempView("cg_lim_b")
+    probe.createOrReplaceTempView("cg_lim_p")
+
+    withSQLConf(
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+      SQLConf.PREFER_SORTMERGEJOIN.key -> "false",
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+      SQLConf.SHUFFLE_PARTITIONS.key -> "2",
+      SQLConf.SHUFFLED_HASH_JOIN_SPILL_ENABLED.key -> "true",
+      SQLConf.SHUFFLED_HASH_JOIN_SPILL_NUM_PARTITIONS.key -> "4",
+      SQLConf.SHUFFLED_HASH_JOIN_SPILL_MAX_DEPTH.key -> "1",
+      SQLConf.SHUFFLED_HASH_JOIN_SPILL_MEMORY_THRESHOLD.key -> "32768"
+    ) {
+      // Subquery with LIMIT 5 followed by outer count(*) forces LocalLimitExec inside the
+      // same WholeStageCodegen stage above ShuffledHashJoinExec.
+      val df5 = spark.sql(
+        "SELECT count(*) FROM (" +
+          "SELECT /*+ SHUFFLE_HASH(b) */ p.pk, b.bv, length(b.bpad) " +
+          "FROM cg_lim_p p INNER JOIN cg_lim_b b ON p.pk = b.bk LIMIT 5)")
+      assert(df5.collect().head.getLong(0) == 5L)
+      val plan = df5.queryExecution.executedPlan
+      val limits = collect(plan) { case l: LocalLimitExec => l }
+      val shjs = collect(plan) { case j: ShuffledHashJoinExec => j }
+      assert(limits.nonEmpty, s"Expected LocalLimitExec in plan:\n$plan")
+      assert(shjs.size == 1)
+      assert(shjs.head.metrics("spilledBuckets").value > 0L)
+      // Full inner join produces 6400 rows; fused LocalLimit(5) across 2 partitions stops early.
+      assert(shjs.head.metrics("numOutputRows").value <= 20L)
+    }
+  }
+
+  test("LeftSingle under Grace spill and SMJ fallback preserves unmatched and rejects duplicates") {
+    val outer = (0 until 300).map(i => (if (i % 30 == 0) null else Int.box(i), i))
+      .toDF("ok", "ov")
+    val uniqueInner = (0 until 200).map(i => (i, i * 10, "u" * 256)).toDF("ik", "iv", "ipad")
+    val dupInner = ((0 until 200).map(i => (i, i * 10, "d" * 256)) :+ (5, 999, "d" * 256))
+      .toDF("ik", "iv", "ipad")
+    outer.createOrReplaceTempView("ls_outer")
+    uniqueInner.createOrReplaceTempView("ls_unique")
+    dupInner.createOrReplaceTempView("ls_dup")
+
+    val uniqueSql =
+      "SELECT o.ok, o.ov, " +
+        "(SELECT /*+ SHUFFLE_HASH(i) */ length(i.ipad) + i.iv " +
+        " FROM ls_unique i WHERE i.ik = o.ok) AS sub_val " +
+        "FROM ls_outer o"
+    val expected = withSQLConf(
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+      SQLConf.PREFER_SORTMERGEJOIN.key -> "true",
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+      SQLConf.SHUFFLED_HASH_JOIN_SPILL_ENABLED.key -> "false"
+    ) {
+      spark.sql(uniqueSql).collect()
+    }
+
+    for (maxDepth <- Seq("1", "0")) {
+      withSQLConf(
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.PREFER_SORTMERGEJOIN.key -> "false",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+        SQLConf.SHUFFLED_HASH_JOIN_SPILL_ENABLED.key -> "true",
+        SQLConf.SHUFFLED_HASH_JOIN_SPILL_NUM_PARTITIONS.key -> "4",
+        SQLConf.SHUFFLED_HASH_JOIN_SPILL_MAX_DEPTH.key -> maxDepth,
+        SQLConf.SHUFFLED_HASH_JOIN_SPILL_MEMORY_THRESHOLD.key -> "16384"
+      ) {
+        val df = spark.sql(uniqueSql)
+        val shjs = collect(df.queryExecution.executedPlan) { case j: ShuffledHashJoinExec => j }
+        assert(shjs.size == 1 &&
+          shjs.head.joinType == org.apache.spark.sql.catalyst.plans.LeftSingle)
+        checkAnswer(df, expected)
+        if (maxDepth == "1") {
+          assert(shjs.head.metrics("spilledBuckets").value > 0L)
+        } else {
+          assert(shjs.head.metrics("smjFallbackBuckets").value > 0L)
+        }
+
+        val dupSql =
+          "SELECT o.ok, " +
+            "(SELECT /*+ SHUFFLE_HASH(i) */ length(i.ipad) + i.iv " +
+            " FROM ls_dup i WHERE i.ik = o.ok) AS sub_val " +
+            "FROM ls_outer o"
+        val err = intercept[Exception] {
+          spark.sql(dupSql).collect()
+        }
+        assert(err.getMessage.contains("SCALAR_SUBQUERY_TOO_MANY_ROWS") ||
+          Option(err.getCause).exists(_.getMessage.contains("SCALAR_SUBQUERY_TOO_MANY_ROWS")))
+      }
+    }
+  }
+
+  test("Whole-Stage Codegen spill factory does not leak SparkPlan on ScalarSubquery/InSubquery") {
+    import org.apache.spark.sql.execution.{SparkPlan, WholeStageCodegenExec}
+
+    val build = (0 until 300).map(i => (i % 50, i, "b" * 128)).toDF("bk", "bv", "bpad")
+    val probe = (0 until 300).map(i => (i % 50, i, "p" * 128)).toDF("pk", "pv", "ppad")
+    val sub = Seq(10, 20, 30).toDF("sk")
+    build.createOrReplaceTempView("ser_b")
+    probe.createOrReplaceTempView("ser_p")
+    sub.createOrReplaceTempView("ser_sub")
+
+    withSQLConf(
+      SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+      SQLConf.PREFER_SORTMERGEJOIN.key -> "false",
+      SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+      SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+      SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+      SQLConf.SHUFFLED_HASH_JOIN_SPILL_ENABLED.key -> "true",
+      SQLConf.SHUFFLED_HASH_JOIN_SPILL_MEMORY_THRESHOLD.key -> "16384"
+    ) {
+      // ScalarSubquery in residual condition must be replaced with literals (no SparkPlan leak).
+      val scalarDf = spark.sql(
+        "SELECT /*+ SHUFFLE_HASH(b) */ p.pk, b.bv, length(b.bpad) " +
+          "FROM ser_p p INNER JOIN ser_b b " +
+          "ON p.pk = b.bk AND b.bv > (SELECT min(sk) FROM ser_sub)")
+      assert(scalarDf.collect().nonEmpty)
+      val plan = scalarDf.queryExecution.executedPlan
+      val stages = collect(plan) {
+        case w: WholeStageCodegenExec
+            if w.collect { case j: ShuffledHashJoinExec => j }.nonEmpty => w
+      }
+      assert(stages.size == 1)
+      val (ctx, _) = stages.head.doCodeGen()
+      val factories = ctx.references.collect {
+        case f: SpillableShuffledHashJoinExecutorFactory => f
+      }
+      assert(factories.size == 1)
+      // Serialize all codegen references (not just factory) and ensure zero SparkPlan leakage.
+      val baos = new java.io.ByteArrayOutputStream()
+      val oos = new java.io.ObjectOutputStream(baos) {
+        enableReplaceObject(true)
+        override def replaceObject(obj: AnyRef): AnyRef = {
+          assert(!obj.isInstanceOf[SparkPlan],
+            s"Codegen references leaked SparkPlan: ${obj.getClass.getName}")
+          obj
+        }
+      }
+      ctx.references.foreach(oos.writeObject)
+      oos.close()
+
+      // Direct check: a ShuffledHashJoinExec whose condition contains an InSubqueryExec (a
+      // non-scalar PlanExpression) must disable codegen under spill mode so its BaseSubqueryExec
+      // plan is never captured in generated codegen closures.
+      import org.apache.spark.sql.catalyst.expressions.AttributeReference
+      import org.apache.spark.sql.catalyst.optimizer.BuildRight
+      import org.apache.spark.sql.catalyst.plans.Inner
+      import org.apache.spark.sql.execution.{InSubqueryExec, LocalTableScanExec, SubqueryExec}
+      import org.apache.spark.sql.types.IntegerType
+
+      val kL = AttributeReference("lk", IntegerType, nullable = false)()
+      val kR = AttributeReference("rk", IntegerType, nullable = false)()
+      val kS = AttributeReference("sk", IntegerType, nullable = false)()
+      val scanL = LocalTableScanExec(Seq(kL), Seq.empty, None)
+      val scanR = LocalTableScanExec(Seq(kR), Seq.empty, None)
+      val subExec = SubqueryExec("sub", LocalTableScanExec(Seq(kS), Seq.empty, None))
+      val shjWithInSub = ShuffledHashJoinExec(
+        leftKeys = Seq(kL),
+        rightKeys = Seq(kR),
+        joinType = Inner,
+        buildSide = BuildRight,
+        condition = Some(InSubqueryExec(kR, subExec, exprId = kS.exprId)),
+        left = scanL,
+        right = scanR)
+      assert(!shjWithInSub.supportCodegen)
+    }
   }
 }

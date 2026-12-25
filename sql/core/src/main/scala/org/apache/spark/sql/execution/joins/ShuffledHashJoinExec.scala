@@ -27,7 +27,9 @@ import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.optimizer.{BuildLeft, BuildRight, BuildSide}
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.physical._
-import org.apache.spark.sql.execution.{RowIterator, ScalarSubquery => ExecScalarSubquery, SparkPlan}
+import org.apache.spark.sql.execution.{
+  InputAdapter, RowIterator, ScalarSubquery => ExecScalarSubquery, SparkPlan
+}
 import org.apache.spark.sql.execution.metric.{SQLMetric, SQLMetrics}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.util.collection.{BitSet, OpenHashSet}
@@ -167,6 +169,8 @@ case class ShuffledHashJoinExec private (
           streamedOutput = streamedOutput,
           output = output,
           condition = condition,
+          streamedOnlyCondition = streamedOnlyCondition,
+          restCondition = restCondition,
           allowsNullKey = allowsNullKey,
           ignoresDuplicatedKey = ignoreDuplicatedKey,
           numPartitions = spillNumPartitions,
@@ -179,8 +183,7 @@ case class ShuffledHashJoinExec private (
           numOutputRows = numOutputRows,
           spillSize = spillSize,
           spilledBuckets = spilledBuckets,
-          smjFallbackBuckets = smjFallbackBuckets,
-          inMemoryJoinFn = runProbe)
+          smjFallbackBuckets = smjFallbackBuckets)
         executor.execute(streamIter, buildIter)
       } else {
         // The closure captures this plan node anyway, so the builder is created in the task, as
@@ -196,232 +199,128 @@ case class ShuffledHashJoinExec private (
       hashedRelation: HashedRelation,
       numOutputRows: SQLMetric,
       isFullOuterJoin: Boolean): Iterator[InternalRow] = {
-    val joinKeys = streamSideKeyGenerator()
-    val joinRow = new JoinedRow
-    val (joinRowWithStream, joinRowWithBuild) = {
-      buildSide match {
-        case BuildLeft => (joinRow.withRight _, joinRow.withLeft _)
-        case BuildRight => (joinRow.withLeft _, joinRow.withRight _)
-      }
-    }
-    val buildNullRow = new GenericInternalRow(buildOutput.length)
-    val streamNullRow = new GenericInternalRow(streamedOutput.length)
-    lazy val streamNullJoinRowWithBuild = {
-      buildSide match {
-        case BuildLeft =>
-          joinRow.withRight(streamNullRow)
-          joinRow.withLeft _
-        case BuildRight =>
-          joinRow.withLeft(streamNullRow)
-          joinRow.withRight _
-      }
-    }
-
-    val iter = if (hashedRelation.keyIsUnique) {
-      buildSideOrFullOuterJoinUniqueKey(streamIter, hashedRelation, joinKeys, joinRowWithStream,
-        joinRowWithBuild, streamNullJoinRowWithBuild, buildNullRow, isFullOuterJoin)
-    } else {
-      buildSideOrFullOuterJoinNonUniqueKey(streamIter, hashedRelation, joinKeys, joinRowWithStream,
-        joinRowWithBuild, streamNullJoinRowWithBuild, buildNullRow, isFullOuterJoin)
-    }
-
-    val resultProj = UnsafeProjection.create(output, output)
-    iter.map { r =>
-      numOutputRows += 1
-      resultProj(r)
-    }
-  }
-
-  /**
-   * Shuffled hash join with unique join keys, where an outer side is the build side.
-   * 1. Process rows from stream side by looking up hash relation.
-   *    Mark the matched rows from build side be looked up.
-   *    A bit set is used to track matched rows with key index.
-   * 2. Process rows from build side by iterating hash relation.
-   *    Filter out rows from build side being matched already,
-   *    by checking key index from bit set.
-   */
-  private def buildSideOrFullOuterJoinUniqueKey(
-      streamIter: Iterator[InternalRow],
-      hashedRelation: HashedRelation,
-      joinKeys: UnsafeProjection,
-      joinRowWithStream: InternalRow => JoinedRow,
-      joinRowWithBuild: InternalRow => JoinedRow,
-      streamNullJoinRowWithBuild: => InternalRow => JoinedRow,
-      buildNullRow: GenericInternalRow,
-      isFullOuterJoin: Boolean): Iterator[InternalRow] = {
-    val matchedKeys = new BitSet(hashedRelation.maxNumKeysIndex)
-    longMetric("buildDataSize") += matchedKeys.capacity / 8
-
-    def noMatch = if (isFullOuterJoin) {
-      Some(joinRowWithBuild(buildNullRow))
-    } else {
-      None
-    }
-
-    // Process stream side with looking up hash relation
-    val streamResultIter = streamIter.flatMap { srow =>
-      joinRowWithStream(srow)
-      val keys = joinKeys(srow)
-      if (keys.anyNull) {
-        noMatch
-      } else {
-        val matched = hashedRelation.getValueWithKeyIndex(keys)
-        if (matched != null) {
-          val keyIndex = matched.getKeyIndex
-          val buildRow = matched.getValue
-          val joinRow = joinRowWithBuild(buildRow)
-          if (boundCondition(joinRow)) {
-            matchedKeys.set(keyIndex)
-            Some(joinRow)
-          } else {
-            noMatch
-          }
-        } else {
-          noMatch
-        }
-      }
-    }
-
-    // Process build side with filtering out the matched rows
-    val buildResultIter = hashedRelation.valuesWithKeyIndex().flatMap {
-      valueRowWithKeyIndex =>
-        val keyIndex = valueRowWithKeyIndex.getKeyIndex
-        val isMatched = matchedKeys.get(keyIndex)
-        if (!isMatched) {
-          val buildRow = valueRowWithKeyIndex.getValue
-          Some(streamNullJoinRowWithBuild(buildRow))
-        } else {
-          None
-        }
-    }
-
-    streamResultIter ++ buildResultIter
-  }
-
-  /**
-   * Shuffled hash join with non-unique join keys, where an outer side is the build side.
-   * 1. Process rows from stream side by looking up hash relation.
-   *    Mark the matched rows from build side be looked up.
-   *    A [[OpenHashSet]] (Long) is used to track matched rows with
-   *    key index (Int) and value index (Int) together.
-   * 2. Process rows from build side by iterating hash relation.
-   *    Filter out rows from build side being matched already,
-   *    by checking key index and value index from [[OpenHashSet]].
-   *
-   * The "value index" is defined as the index of the tuple in the chain
-   * of tuples having the same key. For example, if certain key is found thrice,
-   * the value indices of its tuples will be 0, 1 and 2.
-   * Note that value indices of tuples with different keys are incomparable.
-   */
-  private def buildSideOrFullOuterJoinNonUniqueKey(
-      streamIter: Iterator[InternalRow],
-      hashedRelation: HashedRelation,
-      joinKeys: UnsafeProjection,
-      joinRowWithStream: InternalRow => JoinedRow,
-      joinRowWithBuild: InternalRow => JoinedRow,
-      streamNullJoinRowWithBuild: => InternalRow => JoinedRow,
-      buildNullRow: GenericInternalRow,
-      isFullOuterJoin: Boolean): Iterator[InternalRow] = {
-    val matchedRows = new OpenHashSet[Long]
-    // At the end of the task, update the task's memory usage for this OpenHashSet that tracks
-    // matched rows (its underlying bit-set plus data array).
-    JoinHelper.recordOpenHashSetMemoryUsageOnTaskCompletion(
-      matchedRows, longMetric("buildDataSize"))
-
-    def markRowMatched(keyIndex: Int, valueIndex: Int): Unit = {
-      val rowIndex: Long = (keyIndex.toLong << 32) | valueIndex
-      matchedRows.add(rowIndex)
-    }
-
-    def isRowMatched(keyIndex: Int, valueIndex: Int): Boolean = {
-      val rowIndex: Long = (keyIndex.toLong << 32) | valueIndex
-      matchedRows.contains(rowIndex)
-    }
-
-    // Process stream side with looking up hash relation
-    val streamResultIter = streamIter.flatMap { srow =>
-      val joinRow = joinRowWithStream(srow)
-      val keys = joinKeys(srow)
-      if (keys.anyNull) {
-        // return row with build side NULL row to satisfy full outer join semantics if enabled
-        if (isFullOuterJoin) {
-          Iterator.single(joinRowWithBuild(buildNullRow))
-        } else {
-          Iterator.empty
-        }
-      } else {
-        val buildIter = hashedRelation.getWithKeyIndex(keys)
-        new RowIterator {
-          private var found = false
-          private var valueIndex = -1
-          override def advanceNext(): Boolean = {
-            while (buildIter != null && buildIter.hasNext) {
-              val buildRowWithKeyIndex = buildIter.next()
-              val keyIndex = buildRowWithKeyIndex.getKeyIndex
-              val buildRow = buildRowWithKeyIndex.getValue
-              valueIndex += 1
-              if (boundCondition(joinRowWithBuild(buildRow))) {
-                markRowMatched(keyIndex, valueIndex)
-                found = true
-                return true
-              }
-            }
-            // When we reach here, it means no match is found for this key.
-            // So we need to return one row with build side NULL row,
-            // to satisfy the full outer join semantic if enabled.
-            if (!found && isFullOuterJoin) {
-              joinRowWithBuild(buildNullRow)
-              // Set `found` to be true as we only need to return one row
-              // but no more.
-              found = true
-              return true
-            }
-            false
-          }
-          override def getRow: InternalRow = joinRow
-        }.toScala
-      }
-    }
-
-    // Process build side with filtering out the matched rows
-    var prevKeyIndex = -1
-    var valueIndex = -1
-    val buildResultIter = hashedRelation.valuesWithKeyIndex().flatMap {
-      valueRowWithKeyIndex =>
-        val keyIndex = valueRowWithKeyIndex.getKeyIndex
-        if (prevKeyIndex == -1 || keyIndex != prevKeyIndex) {
-          valueIndex = 0
-          prevKeyIndex = keyIndex
-        } else {
-          valueIndex += 1
-        }
-
-        val isMatched = isRowMatched(keyIndex, valueIndex)
-        if (!isMatched) {
-          val buildRow = valueRowWithKeyIndex.getValue
-          Some(streamNullJoinRowWithBuild(buildRow))
-        } else {
-          None
-        }
-    }
-
-    streamResultIter ++ buildResultIter
+    ShuffledHashJoinExec.buildSideOrFullOuterJoin(
+      buildSide = buildSide,
+      streamBoundKeys = streamedBoundKeys,
+      buildOutput = buildOutput,
+      streamedOutput = streamedOutput,
+      output = output,
+      condition = condition,
+      streamIter = streamIter,
+      hashedRelation = hashedRelation,
+      numOutputRows = numOutputRows,
+      buildDataSize = longMetric("buildDataSize"),
+      isFullOuterJoin = isFullOuterJoin)
   }
 
   override def supportCodegen: Boolean = {
-    if (spillEnabled) {
-      false
-    } else {
-      joinType match {
-        case FullOuter => conf.getConf(SQLConf.ENABLE_FULL_OUTER_SHUFFLED_HASH_JOIN_CODEGEN)
-        case LeftOuter if buildSide == BuildLeft =>
-          conf.getConf(SQLConf.ENABLE_BUILD_SIDE_OUTER_SHUFFLED_HASH_JOIN_CODEGEN)
-        case RightOuter if buildSide == BuildRight =>
-          conf.getConf(SQLConf.ENABLE_BUILD_SIDE_OUTER_SHUFFLED_HASH_JOIN_CODEGEN)
-        case _ => true
-      }
+    // Non-scalar PlanExpressions (e.g. InSubqueryExec) hold a non-transient BaseSubqueryExec plan
+    // that cannot be replaced via ExecScalarSubquery.replaceWithLiterals; fall back to interpreted
+    // doExecute() under spill mode so generated codegen closures never capture a SparkPlan.
+    if (spillEnabled && expressions.exists(_.exists {
+      case _: ExecScalarSubquery => false
+      case _: PlanExpression[_] => true
+      case _ => false
+    })) {
+      return false
     }
+    joinType match {
+      case FullOuter => conf.getConf(SQLConf.ENABLE_FULL_OUTER_SHUFFLED_HASH_JOIN_CODEGEN)
+      case LeftOuter if buildSide == BuildLeft =>
+        conf.getConf(SQLConf.ENABLE_BUILD_SIDE_OUTER_SHUFFLED_HASH_JOIN_CODEGEN)
+      case RightOuter if buildSide == BuildRight =>
+        conf.getConf(SQLConf.ENABLE_BUILD_SIDE_OUTER_SHUFFLED_HASH_JOIN_CODEGEN)
+      case _ => true
+    }
+  }
+
+  override protected def canCheckLimitNotReached: Boolean =
+    spillEnabled || super.canCheckLimitNotReached
+
+  override protected def genStreamSideJoinKey(
+      ctx: CodegenContext,
+      input: Seq[ExprCode]): (ExprCode, String) = {
+    if (spillEnabled) {
+      // SpillableShuffledHashJoinExecutor builds UnsafeHashedRelation (including for single
+      // LongType or packed IntegralType keys), which requires UnsafeRow lookup keys.
+      ctx.currentVars = input
+      val ev = GenerateUnsafeProjection.createCode(ctx, streamedBoundKeys)
+      (ev, s"${ev.value}.anyNull()")
+    } else {
+      super.genStreamSideJoinKey(ctx, input)
+    }
+  }
+
+  @transient private lazy val currentSpillTerms =
+    new ThreadLocal[ShuffledHashJoinExec.SpillableCodegenTerms]()
+
+  private def createSpillExecutorFactory(): SpillableShuffledHashJoinExecutorFactory = {
+    val allowsNullKey = joinType == FullOuter ||
+      (joinType == LeftOuter && buildSide == BuildLeft) ||
+      (joinType == RightOuter && buildSide == BuildRight)
+    new SpillableShuffledHashJoinExecutorFactory(
+      joinType = joinType,
+      buildSide = buildSide,
+      buildBoundKeys = buildBoundKeys.map(ExecScalarSubquery.replaceWithLiterals).toVector,
+      streamBoundKeys = streamedBoundKeys.map(ExecScalarSubquery.replaceWithLiterals).toVector,
+      buildOutput = buildOutput.toVector,
+      streamedOutput = streamedOutput.toVector,
+      output = output.toVector,
+      condition = condition.map(ExecScalarSubquery.replaceWithLiterals),
+      streamedOnlyCondition = streamedOnlyCondition.map(ExecScalarSubquery.replaceWithLiterals),
+      restCondition = restCondition.map(ExecScalarSubquery.replaceWithLiterals),
+      allowsNullKey = allowsNullKey,
+      ignoresDuplicatedKey = ignoreDuplicatedKey,
+      numPartitions = conf.shuffledHashJoinSpillNumPartitions,
+      maxDepth = conf.shuffledHashJoinSpillMaxDepth,
+      memoryThreshold = conf.shuffledHashJoinSpillMemoryThreshold,
+      smjInMemoryThreshold = conf.sortMergeJoinExecBufferInMemoryThreshold,
+      smjSpillThreshold = conf.sortMergeJoinExecBufferSpillThreshold,
+      buildTime = longMetric("buildTime"),
+      buildDataSize = longMetric("buildDataSize"),
+      numOutputRows = longMetric("numOutputRows"),
+      spillSize = longMetric("spillSize"),
+      spilledBuckets = longMetric("spilledBuckets"),
+      smjFallbackBuckets = longMetric("smjFallbackBuckets"))
+  }
+
+  private def getOrCreateSpillTerms(
+      ctx: CodegenContext): ShuffledHashJoinExec.SpillableCodegenTerms = {
+    val existing = currentSpillTerms.get()
+    if (existing != null && (existing.ctx eq ctx)) {
+      return existing
+    }
+    val factoryObj = ctx.addReferenceObj("spillExecutorFactory", createSpillExecutorFactory())
+    val execCls = classOf[SpillableShuffledHashJoinExecutor].getName
+    val relCls = classOf[HashedRelation].getName
+    val executorTerm = ctx.addMutableState(execCls, "spillExecutor",
+      v => s"$v = $factoryObj.create();", forceInline = true)
+    val relationTerm = ctx.addMutableState(relCls, "relation",
+      v => s"$v = null;", forceInline = true)
+    val streamedIterTerm = ctx.addMutableState("scala.collection.Iterator", "spillStreamedInput",
+      v => s"$v = inputs[0];", forceInline = true)
+    val buildIterTerm = ctx.addMutableState("scala.collection.Iterator", "spillBuildInput",
+      v => s"$v = inputs[1];", forceInline = true)
+    val initializedTerm = ctx.addMutableState("boolean", "spillInitialized",
+      v => s"$v = false;", forceInline = true)
+    val spilledTerm = ctx.addMutableState("boolean", "spillActive",
+      v => s"$v = false;", forceInline = true)
+    val doneTerm = ctx.addMutableState("boolean", "spillDone",
+      v => s"$v = true;", forceInline = true)
+    val fallbackIterTerm = ctx.addMutableState("scala.collection.Iterator", "spillFallbackIter",
+      v => s"$v = null;", forceInline = true)
+    val terms = ShuffledHashJoinExec.SpillableCodegenTerms(
+      ctx = ctx,
+      executorTerm = executorTerm,
+      relationTerm = relationTerm,
+      streamedIterTerm = streamedIterTerm,
+      buildIterTerm = buildIterTerm,
+      initializedTerm = initializedTerm,
+      spilledTerm = spilledTerm,
+      doneTerm = doneTerm,
+      fallbackIterTerm = fallbackIterTerm)
+    currentSpillTerms.set(terms)
+    terms
   }
 
   override def inputRDDs(): Seq[RDD[InternalRow]] = {
@@ -431,6 +330,10 @@ case class ShuffledHashJoinExec private (
   override def needCopyResult: Boolean = true
 
   protected override def prepareRelation(ctx: CodegenContext): HashedRelationInfo = {
+    if (spillEnabled) {
+      val terms = getOrCreateSpillTerms(ctx)
+      return HashedRelationInfo(terms.relationTerm, keyIsUnique = false, isEmpty = false)
+    }
     // A scalar subquery in the keys would carry its plan along, so use its result instead, as the
     // generated code of the scalar subquery does. Its result is ready, as `produce` waits for the
     // subqueries of this plan.
@@ -445,6 +348,92 @@ case class ShuffledHashJoinExec private (
   }
 
   override def doProduce(ctx: CodegenContext): String = {
+    if (!spillEnabled) {
+      return doProduceNative(ctx)
+    }
+    require(
+      streamedPlan.isInstanceOf[InputAdapter] && buildPlan.isInstanceOf[InputAdapter],
+      "Spillable ShuffledHashJoinExec codegen requires both children to be wrapped in " +
+        s"InputAdapter, got streamed=${streamedPlan.nodeName}, build=${buildPlan.nodeName}")
+    try {
+      val terms = getOrCreateSpillTerms(ctx)
+      val savedPrefix = ctx.freshNamePrefix
+      val limitCond = limitNotReachedCond
+      val (fastPathCode, lazyFastPathInit, lazyFastPathCleanup) =
+        doProduceFastPath(ctx, lazyInit = true, limitCond = limitCond)
+
+      ctx.freshNamePrefix = savedPrefix
+      val spillOut = ctx.freshName("spillOut")
+      val consumeSpillBody = try {
+        consume(ctx, null, spillOut)
+      } finally {
+        ctx.freshNamePrefix = savedPrefix
+      }
+      val consumeSpillName = ctx.freshName("consumeSpill")
+      val consumeSpillFunc = ctx.addNewFunction(consumeSpillName,
+        s"""
+           |private void $consumeSpillName() throws java.io.IOException {
+           |  while ($limitCond ${terms.fallbackIterTerm}.hasNext()) {
+           |    UnsafeRow $spillOut = (UnsafeRow) ${terms.fallbackIterTerm}.next();
+           |    $consumeSpillBody
+           |    ${shouldStopCheckCode}
+           |  }
+           |}
+         """.stripMargin)
+
+      val buildResCls = classOf[SpillableBuildResult].getName
+      val buildRes = ctx.freshName("spillBuildRes")
+
+      s"""
+         |if (!${terms.initializedTerm}) {
+         |  ${terms.initializedTerm} = true;
+         |  if ($limitCond true) {
+         |    $buildResCls $buildRes =
+         |      ${terms.executorTerm}.tryBuildInMemory(${terms.buildIterTerm});
+         |    if ($buildRes.isSpilled()) {
+         |      ${terms.spilledTerm} = true;
+         |      ${terms.fallbackIterTerm} = ${terms.executorTerm}.finishSpill(
+         |        $buildRes, ${terms.streamedIterTerm}, ${terms.buildIterTerm}, 0);
+         |    } else {
+         |      ${terms.relationTerm} = $buildRes.hashedRelation();
+         |      $lazyFastPathInit
+         |    }
+         |    ${terms.doneTerm} = false;
+         |  }
+         |}
+         |if (!${terms.doneTerm}) {
+         |  if (${terms.spilledTerm}) {
+         |    $consumeSpillFunc();
+         |    ${shouldStopCheckCode}
+         |    if (!shouldStop()) {
+         |      ${terms.executorTerm}.close();
+         |      ${terms.fallbackIterTerm} = null;
+         |      ${terms.doneTerm} = true;
+         |    }
+         |  } else {
+         |    $fastPathCode
+         |    if (!shouldStop()) {
+         |      ${terms.executorTerm}.closeRelation(${terms.relationTerm});
+         |      ${terms.relationTerm} = null;
+         |      $lazyFastPathCleanup
+         |      ${terms.doneTerm} = true;
+         |    }
+         |  }
+         |}
+       """.stripMargin
+    } finally {
+      currentSpillTerms.remove()
+    }
+  }
+
+  private def doProduceNative(ctx: CodegenContext): String = {
+    doProduceFastPath(ctx, lazyInit = false, limitCond = "")._1
+  }
+
+  private def doProduceFastPath(
+      ctx: CodegenContext,
+      lazyInit: Boolean,
+      limitCond: String): (String, String, String) = {
     // Specialize `doProduce` code for full outer join and build-side outer join,
     // because we need to iterate streamed and build side separately.
     val specializedProduce = joinType match {
@@ -454,18 +443,20 @@ case class ShuffledHashJoinExec private (
       case _ => false
     }
     if (!specializedProduce) {
-      return super.doProduce(ctx)
+      return (super.doProduce(ctx), "", "")
     }
 
     val HashedRelationInfo(relationTerm, _, _) = prepareRelation(ctx)
 
     // Inline mutable state since not many join operations in a task
     val keyIsUnique = ctx.addMutableState("boolean", "keyIsUnique",
-      v => s"$v = $relationTerm.keyIsUnique();", forceInline = true)
+      v => if (lazyInit) s"$v = false;" else s"$v = $relationTerm.keyIsUnique();",
+      forceInline = true)
     val streamedInput = ctx.addMutableState("scala.collection.Iterator", "streamedInput",
       v => s"$v = inputs[0];", forceInline = true)
     val buildInput = ctx.addMutableState("scala.collection.Iterator", "buildInput",
-      v => s"$v = $relationTerm.valuesWithKeyIndex();", forceInline = true)
+      v => if (lazyInit) s"$v = null;" else s"$v = $relationTerm.valuesWithKeyIndex();",
+      forceInline = true)
     val streamedRow = ctx.addMutableState("InternalRow", "streamedRow", forceInline = true)
     val buildRow = ctx.addMutableState("InternalRow", "buildRow", forceInline = true)
 
@@ -506,22 +497,49 @@ case class ShuffledHashJoinExec private (
        """.stripMargin)
 
     val isFullOuterJoin = joinType == FullOuter
-    val joinWithUniqueKey = codegenBuildSideOrFullOuterJoinWithUniqueKey(
-      ctx, (streamedRow, buildRow), (streamedInput, buildInput), streamedKeyEv, streamedKeyAnyNull,
-      streamedKeyExprCode.value, relationTerm, conditionCheck, consumeOuterJoinRowFuncName,
-      isFullOuterJoin)
-    val joinWithNonUniqueKey = codegenBuildSideOrFullOuterJoinNonUniqueKey(
-      ctx, (streamedRow, buildRow), (streamedInput, buildInput), streamedKeyEv, streamedKeyAnyNull,
-      streamedKeyExprCode.value, relationTerm, conditionCheck, consumeOuterJoinRowFuncName,
-      isFullOuterJoin)
+    val (joinWithUniqueKey, uniqueKeyInit, uniqueKeyCleanup) =
+      codegenBuildSideOrFullOuterJoinWithUniqueKey(
+        ctx, (streamedRow, buildRow), (streamedInput, buildInput), streamedKeyEv,
+        streamedKeyAnyNull, streamedKeyExprCode.value, relationTerm, conditionCheck,
+        consumeOuterJoinRowFuncName, isFullOuterJoin, lazyInit, limitCond)
+    val (joinWithNonUniqueKey, nonUniqueKeyInit, nonUniqueKeyCleanup) =
+      codegenBuildSideOrFullOuterJoinNonUniqueKey(
+        ctx, (streamedRow, buildRow), (streamedInput, buildInput), streamedKeyEv,
+        streamedKeyAnyNull, streamedKeyExprCode.value, relationTerm, conditionCheck,
+        consumeOuterJoinRowFuncName, isFullOuterJoin, lazyInit, limitCond)
 
-    s"""
-       |if ($keyIsUnique) {
-       |  $joinWithUniqueKey
-       |} else {
-       |  $joinWithNonUniqueKey
-       |}
-     """.stripMargin
+    val lazyInitCode = if (lazyInit) {
+      s"""
+         |$keyIsUnique = $relationTerm.keyIsUnique();
+         |$buildInput = $relationTerm.valuesWithKeyIndex();
+         |if ($keyIsUnique) {
+         |  $uniqueKeyInit
+         |} else {
+         |  $nonUniqueKeyInit
+         |}
+       """.stripMargin
+    } else {
+      ""
+    }
+    val lazyCleanupCode = if (lazyInit) {
+      s"""
+         |$buildInput = null;
+         |$uniqueKeyCleanup
+         |$nonUniqueKeyCleanup
+       """.stripMargin
+    } else {
+      ""
+    }
+
+    val fastPathCode =
+      s"""
+         |if ($keyIsUnique) {
+         |  $joinWithUniqueKey
+         |} else {
+         |  $joinWithNonUniqueKey
+         |}
+       """.stripMargin
+    (fastPathCode, lazyInitCode, lazyCleanupCode)
   }
 
   /**
@@ -538,11 +556,21 @@ case class ShuffledHashJoinExec private (
       relationTerm: String,
       conditionCheck: String,
       consumeOuterJoinRow: String,
-      isFullOuterJoin: Boolean): String = {
+      isFullOuterJoin: Boolean,
+      lazyInit: Boolean,
+      limitCond: String): (String, String, String) = {
     // Inline mutable state since not many join operations in a task
     val matchedKeySetClsName = classOf[BitSet].getName
     val matchedKeySet = ctx.addMutableState(matchedKeySetClsName, "matchedKeySet",
-      v => s"$v = new $matchedKeySetClsName($relationTerm.maxNumKeysIndex());", forceInline = true)
+      v => if (lazyInit) {
+        s"$v = null;"
+      } else {
+        s"$v = new $matchedKeySetClsName($relationTerm.maxNumKeysIndex());"
+      },
+      forceInline = true)
+    val matchedKeySetInit =
+      s"$matchedKeySet = new $matchedKeySetClsName($relationTerm.maxNumKeysIndex());"
+    val matchedKeySetCleanup = s"$matchedKeySet = null;"
     val rowWithIndexClsName = classOf[ValueRowWithKeyIndex].getName
     val rowWithIndex = ctx.freshName("rowWithIndex")
     val foundMatch = ctx.freshName("foundMatch")
@@ -551,7 +579,7 @@ case class ShuffledHashJoinExec private (
 
     val joinStreamSide =
       s"""
-         |while ($streamedInput.hasNext()) {
+         |while ($limitCond $streamedInput.hasNext()) {
          |  $streamedRow = (InternalRow) $streamedInput.next();
          |
          |  // generate join key for stream side
@@ -590,7 +618,7 @@ case class ShuffledHashJoinExec private (
          |$streamedRow = null;
          |
          |// find non-matched rows from HashedRelation
-         |while ($buildInput.hasNext()) {
+         |while ($limitCond $buildInput.hasNext()) {
          |  $rowWithIndexClsName $rowWithIndex = ($rowWithIndexClsName) $buildInput.next();
          |
          |  // check if key index is not in matched keys set
@@ -603,10 +631,10 @@ case class ShuffledHashJoinExec private (
          |}
        """.stripMargin
 
-    s"""
+    (s"""
        |$joinStreamSide
        |$filterBuildSide
-     """.stripMargin
+     """.stripMargin, matchedKeySetInit, matchedKeySetCleanup)
   }
 
   /**
@@ -623,12 +651,21 @@ case class ShuffledHashJoinExec private (
       relationTerm: String,
       conditionCheck: String,
       consumeOuterJoinRow: String,
-      isFullOuterJoin: Boolean): String = {
+      isFullOuterJoin: Boolean,
+      lazyInit: Boolean,
+      limitCond: String): (String, String, String) = {
     // Inline mutable state since not many join operations in a task
     val matchedRowSetClsName = classOf[OpenHashSet[_]].getName
     val matchedRowSet = ctx.addMutableState(matchedRowSetClsName, "matchedRowSet",
-      v => s"$v = new $matchedRowSetClsName(scala.reflect.ClassTag$$.MODULE$$.Long());",
+      v => if (lazyInit) {
+        s"$v = null;"
+      } else {
+        s"$v = new $matchedRowSetClsName(scala.reflect.ClassTag$$.MODULE$$.Long());"
+      },
       forceInline = true)
+    val matchedRowSetInit =
+      s"$matchedRowSet = new $matchedRowSetClsName(scala.reflect.ClassTag$$.MODULE$$.Long());"
+    val matchedRowSetCleanup = s"$matchedRowSet = null;"
     val prevKeyIndex = ctx.addMutableState("int", "prevKeyIndex",
       v => s"$v = -1;", forceInline = true)
     val valueIndex = ctx.addMutableState("int", "valueIndex",
@@ -645,7 +682,7 @@ case class ShuffledHashJoinExec private (
 
     val joinStreamSide =
       s"""
-         |while ($streamedInput.hasNext()) {
+         |while ($limitCond $streamedInput.hasNext()) {
          |  $streamedRow = (InternalRow) $streamedInput.next();
          |
          |  // generate join key for stream side
@@ -689,7 +726,7 @@ case class ShuffledHashJoinExec private (
          |$streamedRow = null;
          |
          |// find non-matched rows from HashedRelation
-         |while ($buildInput.hasNext()) {
+         |while ($limitCond $buildInput.hasNext()) {
          |  $rowWithIndexClsName $rowWithIndex = ($rowWithIndexClsName) $buildInput.next();
          |  int $keyIndex = $rowWithIndex.getKeyIndex();
          |  if ($prevKeyIndex == -1 || $keyIndex != $prevKeyIndex) {
@@ -709,10 +746,10 @@ case class ShuffledHashJoinExec private (
          |}
        """.stripMargin
 
-    s"""
+    (s"""
        |$joinStreamSide
        |$filterBuildSide
-     """.stripMargin
+     """.stripMargin, matchedRowSetInit, matchedRowSetCleanup)
   }
 
   override protected def withNewChildrenInternal(
@@ -721,6 +758,17 @@ case class ShuffledHashJoinExec private (
 }
 
 object ShuffledHashJoinExec {
+  private[joins] final case class SpillableCodegenTerms(
+      ctx: CodegenContext,
+      executorTerm: String,
+      relationTerm: String,
+      streamedIterTerm: String,
+      buildIterTerm: String,
+      initializedTerm: String,
+      spilledTerm: String,
+      doneTerm: String,
+      fallbackIterTerm: String)
+
   def apply(
       leftKeys: Seq[Expression],
       rightKeys: Seq[Expression],
@@ -741,6 +789,182 @@ object ShuffledHashJoinExec {
       left,
       right,
       isSkewJoin)
+  }
+
+  /**
+   * Plan-free build-side outer / full outer join probe kernel shared by
+   * [[ShuffledHashJoinExec]] and [[SpillableShuffledHashJoinExecutor]].
+   *
+   * `JoinedRow` always places the logical left side on the left and right side on the right
+   * (matching `leftOutput ++ rightOutput`).
+   */
+  private[joins] def buildSideOrFullOuterJoin(
+      buildSide: BuildSide,
+      streamBoundKeys: Seq[Expression],
+      buildOutput: Seq[Attribute],
+      streamedOutput: Seq[Attribute],
+      output: Seq[Attribute],
+      condition: Option[Expression],
+      streamIter: Iterator[InternalRow],
+      hashedRelation: HashedRelation,
+      numOutputRows: SQLMetric,
+      buildDataSize: SQLMetric,
+      isFullOuterJoin: Boolean): Iterator[InternalRow] = {
+    val joinKeys = UnsafeProjection.create(streamBoundKeys)
+    val joinRow = new JoinedRow
+    val (joinRowWithStream, joinRowWithBuild) = buildSide match {
+      case BuildLeft => (joinRow.withRight _, joinRow.withLeft _)
+      case BuildRight => (joinRow.withLeft _, joinRow.withRight _)
+    }
+    val leftOutput = if (buildSide == BuildLeft) buildOutput else streamedOutput
+    val rightOutput = if (buildSide == BuildLeft) streamedOutput else buildOutput
+    val boundCond: InternalRow => Boolean = condition match {
+      case Some(c) => Predicate.create(c, leftOutput ++ rightOutput).eval _
+      case None => (_: InternalRow) => true
+    }
+    val buildNullRow = new GenericInternalRow(buildOutput.length)
+    val streamNullRow = new GenericInternalRow(streamedOutput.length)
+    lazy val streamNullJoinRowWithBuild = buildSide match {
+      case BuildLeft =>
+        joinRow.withRight(streamNullRow)
+        joinRow.withLeft _
+      case BuildRight =>
+        joinRow.withLeft(streamNullRow)
+        joinRow.withRight _
+    }
+
+    val iter = if (hashedRelation.keyIsUnique) {
+      val matchedKeys = new BitSet(hashedRelation.maxNumKeysIndex)
+      buildDataSize += matchedKeys.capacity / 8
+
+      def noMatch: Option[InternalRow] =
+        if (isFullOuterJoin) Some(joinRowWithBuild(buildNullRow)) else None
+
+      val streamResultIter = streamIter.flatMap { srow =>
+        joinRowWithStream(srow)
+        val keys = joinKeys(srow)
+        if (keys.anyNull) {
+          noMatch
+        } else {
+          val matched = hashedRelation.getValueWithKeyIndex(keys)
+          if (matched != null) {
+            val keyIndex = matched.getKeyIndex
+            val buildRow = matched.getValue
+            val jr = joinRowWithBuild(buildRow)
+            if (boundCond(jr)) {
+              matchedKeys.set(keyIndex)
+              Some(jr)
+            } else {
+              noMatch
+            }
+          } else {
+            noMatch
+          }
+        }
+      }
+
+      val buildResultIter = hashedRelation.valuesWithKeyIndex().flatMap { valueRowWithKeyIndex =>
+        if (!matchedKeys.get(valueRowWithKeyIndex.getKeyIndex)) {
+          Some(streamNullJoinRowWithBuild(valueRowWithKeyIndex.getValue))
+        } else {
+          None
+        }
+      }
+      streamResultIter ++ buildResultIter
+    } else {
+      val matchedRows = new OpenHashSet[Long]
+      // Record estimated memory usage and drop strong reference to `matchedRows` as soon as
+      // this bucket finishes (or on task completion for early termination) so Grace spill
+      // sub-buckets do not retain OpenHashSet instances on the heap until task completion.
+      var matchedRowsRef: OpenHashSet[Long] = matchedRows
+      def recordAndReleaseMatchedRows(): Unit = {
+        val mr = matchedRowsRef
+        if (mr != null) {
+          matchedRowsRef = null
+          val bitSetEstimatedSize = mr.getBitSet.capacity / 8L
+          val dataEstimatedSize = mr.capacity * 8L
+          buildDataSize += (bitSetEstimatedSize + dataEstimatedSize)
+        }
+      }
+      val tc = TaskContext.get()
+      if (tc != null) {
+        tc.addTaskCompletionListener[Unit](_ => recordAndReleaseMatchedRows())
+      }
+
+      def markRowMatched(keyIndex: Int, valueIndex: Int): Unit = {
+        matchedRows.add((keyIndex.toLong << 32) | valueIndex)
+      }
+
+      def isRowMatched(keyIndex: Int, valueIndex: Int): Boolean = {
+        matchedRows.contains((keyIndex.toLong << 32) | valueIndex)
+      }
+
+      val streamResultIter = streamIter.flatMap { srow =>
+        val jr = joinRowWithStream(srow)
+        val keys = joinKeys(srow)
+        if (keys.anyNull) {
+          if (isFullOuterJoin) Iterator.single(joinRowWithBuild(buildNullRow)) else Iterator.empty
+        } else {
+          val buildIter = hashedRelation.getWithKeyIndex(keys)
+          new RowIterator {
+            private var found = false
+            private var valueIndex = -1
+            override def advanceNext(): Boolean = {
+              while (buildIter != null && buildIter.hasNext) {
+                val buildRowWithKeyIndex = buildIter.next()
+                val keyIndex = buildRowWithKeyIndex.getKeyIndex
+                val buildRow = buildRowWithKeyIndex.getValue
+                valueIndex += 1
+                if (boundCond(joinRowWithBuild(buildRow))) {
+                  markRowMatched(keyIndex, valueIndex)
+                  found = true
+                  return true
+                }
+              }
+              if (!found && isFullOuterJoin) {
+                joinRowWithBuild(buildNullRow)
+                found = true
+                return true
+              }
+              false
+            }
+            override def getRow: InternalRow = jr
+          }.toScala
+        }
+      }
+
+      var prevKeyIndex = -1
+      var valueIndex = -1
+      val rawBuildResultIter = hashedRelation.valuesWithKeyIndex().flatMap { valueRowWithKeyIndex =>
+        val keyIndex = valueRowWithKeyIndex.getKeyIndex
+        if (prevKeyIndex == -1 || keyIndex != prevKeyIndex) {
+          valueIndex = 0
+          prevKeyIndex = keyIndex
+        } else {
+          valueIndex += 1
+        }
+        if (!isRowMatched(keyIndex, valueIndex)) {
+          Some(streamNullJoinRowWithBuild(valueRowWithKeyIndex.getValue))
+        } else {
+          None
+        }
+      }
+      val buildResultIter = new Iterator[InternalRow] {
+        override def hasNext: Boolean = {
+          val more = rawBuildResultIter.hasNext
+          if (!more) recordAndReleaseMatchedRows()
+          more
+        }
+        override def next(): InternalRow = rawBuildResultIter.next()
+      }
+      streamResultIter ++ buildResultIter
+    }
+
+    val resultProj = UnsafeProjection.create(output, output)
+    iter.map { r =>
+      numOutputRows += 1
+      resultProj(r)
+    }
   }
 }
 

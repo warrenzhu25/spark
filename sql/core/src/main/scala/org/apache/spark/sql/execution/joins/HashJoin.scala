@@ -181,218 +181,22 @@ trait HashJoin extends JoinCodegenSupport {
         output, (streamedPlan.output ++ buildPlan.output).map(_.withNullability(true)))
   }
 
-  private def innerJoin(
-      streamIter: Iterator[InternalRow],
-      hashedRelation: HashedRelation): Iterator[InternalRow] = {
-    val joinRow = new JoinedRow
-    val joinKeys = streamSideKeyGenerator()
-
-    if (hashedRelation == EmptyHashedRelation) {
-      Iterator.empty
-    } else if (hashedRelation.keyIsUnique) {
-      streamIter.flatMap { srow =>
-        joinRow.withLeft(srow)
-        val matched = hashedRelation.getValue(joinKeys(srow))
-        if (matched != null) {
-          Some(joinRow.withRight(matched)).filter(boundCondition)
-        } else {
-          None
-        }
-      }
-    } else {
-      streamIter.flatMap { srow =>
-        joinRow.withLeft(srow)
-        val matches = hashedRelation.get(joinKeys(srow))
-        if (matches != null) {
-          matches.map(joinRow.withRight).filter(boundCondition)
-        } else {
-          Seq.empty
-        }
-      }
-    }
-  }
-
-  private def outerJoin(
-      streamedIter: Iterator[InternalRow],
-      hashedRelation: HashedRelation,
-      singleJoin: Boolean = false): Iterator[InternalRow] = {
-    val joinedRow = new JoinedRow()
-    val keyGenerator = streamSideKeyGenerator()
-    val nullRow = new GenericInternalRow(buildPlan.output.length)
-
-    if (hashedRelation.keyIsUnique) {
-      streamedIter.map { currentRow =>
-        val rowKey = keyGenerator(currentRow)
-        joinedRow.withLeft(currentRow)
-        // If streamed-only condition is false/null, the full condition can never be true,
-        // so the row is emitted with null build side (no probe needed).
-        val matched = if (boundStreamedOnlyCondition(currentRow)) {
-          hashedRelation.getValue(rowKey)
-        } else {
-          null
-        }
-        if (matched != null && boundRestCondition(joinedRow.withRight(matched))) {
-          joinedRow
-        } else {
-          joinedRow.withRight(nullRow)
-        }
-      }
-    } else {
-      streamedIter.flatMap { currentRow =>
-        val rowKey = keyGenerator(currentRow)
-        joinedRow.withLeft(currentRow)
-        val buildIter = if (boundStreamedOnlyCondition(currentRow)) {
-          hashedRelation.get(rowKey)
-        } else {
-          null
-        }
-        new RowIterator {
-          private var found = false
-          override def advanceNext(): Boolean = {
-            while (buildIter != null && buildIter.hasNext) {
-              val nextBuildRow = buildIter.next()
-              if (boundRestCondition(joinedRow.withRight(nextBuildRow))) {
-                if (found && singleJoin) {
-                  throw QueryExecutionErrors.scalarSubqueryReturnsMultipleRows()
-                }
-                found = true
-                return true
-              }
-            }
-            if (!found) {
-              joinedRow.withRight(nullRow)
-              found = true
-              return true
-            }
-            false
-          }
-          override def getRow: InternalRow = joinedRow
-        }.toScala
-      }
-    }
-  }
-
-  private def semiJoin(
-      streamIter: Iterator[InternalRow],
-      hashedRelation: HashedRelation): Iterator[InternalRow] = {
-    val joinKeys = streamSideKeyGenerator()
-    val joinedRow = new JoinedRow
-
-    if (hashedRelation == EmptyHashedRelation) {
-      Iterator.empty
-    } else if (hashedRelation.keyIsUnique) {
-      streamIter.filter { current =>
-        val key = joinKeys(current)
-        lazy val matched = hashedRelation.getValue(key)
-        !key.anyNull && matched != null &&
-          (condition.isEmpty || boundCondition(joinedRow(current, matched)))
-      }
-    } else {
-      streamIter.filter { current =>
-        val key = joinKeys(current)
-        lazy val buildIter = hashedRelation.get(key)
-        !key.anyNull && buildIter != null && (condition.isEmpty || buildIter.exists {
-          (row: InternalRow) => boundCondition(joinedRow(current, row))
-        })
-      }
-    }
-  }
-
-  private def existenceJoin(
-      streamIter: Iterator[InternalRow],
-      hashedRelation: HashedRelation): Iterator[InternalRow] = {
-    val joinKeys = streamSideKeyGenerator()
-    val result = new GenericInternalRow(Array[Any](null))
-    val joinedRow = new JoinedRow
-
-    if (hashedRelation.keyIsUnique) {
-      streamIter.map { current =>
-        val key = joinKeys(current)
-        val exists = !key.anyNull && boundStreamedOnlyCondition(current) && {
-          val matched = hashedRelation.getValue(key)
-          matched != null && (restCondition.isEmpty ||
-            boundRestCondition(joinedRow(current, matched)))
-        }
-        result.setBoolean(0, exists)
-        joinedRow(current, result)
-      }
-    } else {
-      streamIter.map { current =>
-        val key = joinKeys(current)
-        val exists = !key.anyNull && boundStreamedOnlyCondition(current) && {
-          val buildIter = hashedRelation.get(key)
-          buildIter != null && (restCondition.isEmpty || buildIter.exists {
-            (row: InternalRow) => boundRestCondition(joinedRow(current, row))
-          })
-        }
-        result.setBoolean(0, exists)
-        joinedRow(current, result)
-      }
-    }
-  }
-
-  private def antiJoin(
-      streamIter: Iterator[InternalRow],
-      hashedRelation: HashedRelation): Iterator[InternalRow] = {
-    // If the right side is empty, AntiJoin simply returns the left side.
-    if (hashedRelation == EmptyHashedRelation) {
-      return streamIter
-    }
-
-    val joinKeys = streamSideKeyGenerator()
-    val joinedRow = new JoinedRow
-
-    if (hashedRelation.keyIsUnique) {
-      streamIter.filter { current =>
-        val key = joinKeys(current)
-        lazy val matched = hashedRelation.getValue(key)
-        // If streamed-only condition is false/null, the full condition can never be true,
-        // so the row is guaranteed emitted (no probe needed).
-        key.anyNull || !boundStreamedOnlyCondition(current) || matched == null ||
-          (restCondition.isDefined && !boundRestCondition(joinedRow(current, matched)))
-      }
-    } else {
-      streamIter.filter { current =>
-        val key = joinKeys(current)
-        lazy val buildIter = hashedRelation.get(key)
-        // If streamed-only condition is false/null, the full condition can never be true,
-        // so the row is guaranteed emitted (no probe needed).
-        key.anyNull || !boundStreamedOnlyCondition(current) || buildIter == null ||
-          (restCondition.isDefined && !buildIter.exists {
-            row => boundRestCondition(joinedRow(current, row))
-          })
-      }
-    }
-  }
-
   protected def join(
       streamedIter: Iterator[InternalRow],
       hashed: HashedRelation,
       numOutputRows: SQLMetric): Iterator[InternalRow] = {
-
-    val joinedIter = joinType match {
-      case _: InnerLike =>
-        innerJoin(streamedIter, hashed)
-      case LeftOuter | RightOuter =>
-        outerJoin(streamedIter, hashed)
-      case LeftSingle =>
-        outerJoin(streamedIter, hashed, singleJoin = true)
-      case LeftSemi =>
-        semiJoin(streamedIter, hashed)
-      case LeftAnti =>
-        antiJoin(streamedIter, hashed)
-      case _: ExistenceJoin =>
-        existenceJoin(streamedIter, hashed)
-      case x =>
-        throw new IllegalArgumentException(
-          s"HashJoin should not take $x as the JoinType")
-    }
-
-    val resultProj = createResultProjection()
-    joinedIter.map { r =>
-      numOutputRows += 1
-      resultProj(r)
-    }
+    HashJoin.probeInMemory(
+      joinType = joinType,
+      streamedBoundKeys = streamedBoundKeys,
+      buildOutput = buildPlan.output,
+      streamedOutput = streamedPlan.output,
+      output = output,
+      condition = condition,
+      streamedOnlyCondition = streamedOnlyCondition,
+      restCondition = restCondition,
+      streamedIter = streamedIter,
+      hashed = hashed,
+      numOutputRows = numOutputRows)
   }
 
   /**
@@ -934,6 +738,193 @@ object HashJoin extends CastSupport with SQLConfHelper {
         dataType = keys(index).dataType,
         timeZoneId = Option(conf.sessionLocalTimeZone),
         ansiEnabled = false)
+    }
+  }
+
+  /**
+   * Plan-free in-memory hash join probe kernel shared by [[HashJoin.join]] and
+   * [[SpillableShuffledHashJoinExecutor]] (so task closures never capture a [[SparkPlan]]).
+   *
+   * Note: `JoinedRow` always places the streamed row on the left and build row on the right,
+   * matching `streamedOutput ++ buildOutput`.
+   */
+  private[joins] def probeInMemory(
+      joinType: JoinType,
+      streamedBoundKeys: Seq[Expression],
+      buildOutput: Seq[Attribute],
+      streamedOutput: Seq[Attribute],
+      output: Seq[Attribute],
+      condition: Option[Expression],
+      streamedOnlyCondition: Option[Expression],
+      restCondition: Option[Expression],
+      streamedIter: Iterator[InternalRow],
+      hashed: HashedRelation,
+      numOutputRows: SQLMetric): Iterator[InternalRow] = {
+    val joinKeys = UnsafeProjection.create(streamedBoundKeys)
+    lazy val boundCond: InternalRow => Boolean = condition match {
+      case Some(c) => Predicate.create(c, streamedOutput ++ buildOutput).eval _
+      case None => (_: InternalRow) => true
+    }
+    lazy val boundStreamedOnly: InternalRow => Boolean = streamedOnlyCondition match {
+      case Some(c) => Predicate.create(c, streamedOutput).eval _
+      case None => (_: InternalRow) => true
+    }
+    lazy val boundRest: InternalRow => Boolean = restCondition match {
+      case Some(c) => Predicate.create(c, streamedOutput ++ buildOutput).eval _
+      case None => (_: InternalRow) => true
+    }
+
+    def runOuter(singleJoin: Boolean): Iterator[InternalRow] = {
+      val joinedRow = new JoinedRow()
+      val nullRow = new GenericInternalRow(buildOutput.length)
+      if (hashed.keyIsUnique) {
+        streamedIter.map { currentRow =>
+          val rowKey = joinKeys(currentRow)
+          joinedRow.withLeft(currentRow)
+          val matched = if (boundStreamedOnly(currentRow)) hashed.getValue(rowKey) else null
+          if (matched != null && boundRest(joinedRow.withRight(matched))) {
+            joinedRow
+          } else {
+            joinedRow.withRight(nullRow)
+          }
+        }
+      } else {
+        streamedIter.flatMap { currentRow =>
+          val rowKey = joinKeys(currentRow)
+          joinedRow.withLeft(currentRow)
+          val buildIter = if (boundStreamedOnly(currentRow)) hashed.get(rowKey) else null
+          new RowIterator {
+            private var found = false
+            override def advanceNext(): Boolean = {
+              while (buildIter != null && buildIter.hasNext) {
+                val nextBuildRow = buildIter.next()
+                if (boundRest(joinedRow.withRight(nextBuildRow))) {
+                  if (found && singleJoin) {
+                    throw QueryExecutionErrors.scalarSubqueryReturnsMultipleRows()
+                  }
+                  found = true
+                  return true
+                }
+              }
+              if (!found) {
+                joinedRow.withRight(nullRow)
+                found = true
+                return true
+              }
+              false
+            }
+            override def getRow: InternalRow = joinedRow
+          }.toScala
+        }
+      }
+    }
+
+    val joinedIter = joinType match {
+      case _: InnerLike =>
+        val joinRow = new JoinedRow
+        if (hashed == EmptyHashedRelation) {
+          Iterator.empty
+        } else if (hashed.keyIsUnique) {
+          streamedIter.flatMap { srow =>
+            joinRow.withLeft(srow)
+            val matched = hashed.getValue(joinKeys(srow))
+            if (matched != null) Some(joinRow.withRight(matched)).filter(boundCond) else None
+          }
+        } else {
+          streamedIter.flatMap { srow =>
+            joinRow.withLeft(srow)
+            val matches = hashed.get(joinKeys(srow))
+            if (matches != null) matches.map(joinRow.withRight).filter(boundCond) else Seq.empty
+          }
+        }
+      case LeftOuter | RightOuter =>
+        runOuter(singleJoin = false)
+      case LeftSingle =>
+        runOuter(singleJoin = true)
+      case LeftSemi =>
+        val joinedRow = new JoinedRow
+        if (hashed == EmptyHashedRelation) {
+          Iterator.empty
+        } else if (hashed.keyIsUnique) {
+          streamedIter.filter { current =>
+            val key = joinKeys(current)
+            lazy val matched = hashed.getValue(key)
+            !key.anyNull && matched != null &&
+              (condition.isEmpty || boundCond(joinedRow(current, matched)))
+          }
+        } else {
+          streamedIter.filter { current =>
+            val key = joinKeys(current)
+            lazy val buildIter = hashed.get(key)
+            !key.anyNull && buildIter != null && (condition.isEmpty || buildIter.exists {
+              (row: InternalRow) => boundCond(joinedRow(current, row))
+            })
+          }
+        }
+      case LeftAnti =>
+        if (hashed == EmptyHashedRelation) {
+          streamedIter
+        } else {
+          val joinedRow = new JoinedRow
+          if (hashed.keyIsUnique) {
+            streamedIter.filter { current =>
+              val key = joinKeys(current)
+              lazy val matched = hashed.getValue(key)
+              key.anyNull || !boundStreamedOnly(current) || matched == null ||
+                (restCondition.isDefined && !boundRest(joinedRow(current, matched)))
+            }
+          } else {
+            streamedIter.filter { current =>
+              val key = joinKeys(current)
+              lazy val buildIter = hashed.get(key)
+              key.anyNull || !boundStreamedOnly(current) || buildIter == null ||
+                (restCondition.isDefined && !buildIter.exists {
+                  row => boundRest(joinedRow(current, row))
+                })
+            }
+          }
+        }
+      case _: ExistenceJoin =>
+        val result = new GenericInternalRow(Array[Any](null))
+        val joinedRow = new JoinedRow
+        if (hashed.keyIsUnique) {
+          streamedIter.map { current =>
+            val key = joinKeys(current)
+            val exists = !key.anyNull && boundStreamedOnly(current) && {
+              val matched = hashed.getValue(key)
+              matched != null && (restCondition.isEmpty ||
+                boundRest(joinedRow(current, matched)))
+            }
+            result.setBoolean(0, exists)
+            joinedRow(current, result)
+          }
+        } else {
+          streamedIter.map { current =>
+            val key = joinKeys(current)
+            val exists = !key.anyNull && boundStreamedOnly(current) && {
+              val buildIter = hashed.get(key)
+              buildIter != null && (restCondition.isEmpty || buildIter.exists {
+                (row: InternalRow) => boundRest(joinedRow(current, row))
+              })
+            }
+            result.setBoolean(0, exists)
+            joinedRow(current, result)
+          }
+        }
+      case x =>
+        throw new IllegalArgumentException(s"HashJoin should not take $x as the JoinType")
+    }
+
+    val resultProj = joinType match {
+      case LeftExistence(_) =>
+        UnsafeProjection.create(output, output)
+      case _ =>
+        UnsafeProjection.create(
+          output, (streamedOutput ++ buildOutput).map(_.withNullability(true)))
+    }
+    joinedIter.map { r =>
+      numOutputRows += 1
+      resultProj(r)
     }
   }
 }
