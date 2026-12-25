@@ -240,9 +240,13 @@ case class ShuffledHashJoinExec private (
   override protected def genStreamSideJoinKey(
       ctx: CodegenContext,
       input: Seq[ExprCode]): (ExprCode, String) = {
-    if (spillEnabled) {
-      // SpillableShuffledHashJoinExecutor builds UnsafeHashedRelation (including for single
-      // LongType or packed IntegralType keys), which requires UnsafeRow lookup keys.
+    val allowsNullKey = joinType == FullOuter ||
+      (joinType == LeftOuter && buildSide == BuildLeft) ||
+      (joinType == RightOuter && buildSide == BuildRight)
+    if (spillEnabled &&
+        !SpillableShuffledHashJoinExecutor.supportsLongMap(buildBoundKeys, allowsNullKey)) {
+      // SpillableShuffledHashJoinExecutor builds UnsafeHashedRelation when LongHashedRelation
+      // is not used, which requires UnsafeRow lookup keys.
       ctx.currentVars = input
       val ev = GenerateUnsafeProjection.createCode(ctx, streamedBoundKeys)
       (ev, s"${ev.value}.anyNull()")

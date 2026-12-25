@@ -926,13 +926,13 @@ class SpillableShuffledHashJoinSuite extends QueryTest
       SQLConf.SHUFFLED_HASH_JOIN_SPILL_ENABLED.key -> "true",
       SQLConf.SHUFFLED_HASH_JOIN_SPILL_NUM_PARTITIONS.key -> "4",
       SQLConf.SHUFFLED_HASH_JOIN_SPILL_MAX_DEPTH.key -> "1",
-      SQLConf.SHUFFLED_HASH_JOIN_SPILL_MEMORY_THRESHOLD.key -> "32768"
+      SQLConf.SHUFFLED_HASH_JOIN_SPILL_MEMORY_THRESHOLD.key -> "4096"
     ) {
       // Subquery with LIMIT 5 followed by outer count(*) forces LocalLimitExec inside the
       // same WholeStageCodegen stage above ShuffledHashJoinExec.
       val df5 = spark.sql(
         "SELECT count(*) FROM (" +
-          "SELECT /*+ SHUFFLE_HASH(b) */ p.pk, b.bv, length(b.bpad) " +
+          "SELECT /*+ SHUFFLE_HASH(b) */ p.pk, b.bv, b.bpad " +
           "FROM cg_lim_p p INNER JOIN cg_lim_b b ON p.pk = b.bk LIMIT 5)")
       assert(df5.collect().head.getLong(0) == 5L)
       val plan = df5.queryExecution.executedPlan
@@ -981,7 +981,7 @@ class SpillableShuffledHashJoinSuite extends QueryTest
         SQLConf.SHUFFLED_HASH_JOIN_SPILL_ENABLED.key -> "true",
         SQLConf.SHUFFLED_HASH_JOIN_SPILL_NUM_PARTITIONS.key -> "4",
         SQLConf.SHUFFLED_HASH_JOIN_SPILL_MAX_DEPTH.key -> maxDepth,
-        SQLConf.SHUFFLED_HASH_JOIN_SPILL_MEMORY_THRESHOLD.key -> "16384"
+        SQLConf.SHUFFLED_HASH_JOIN_SPILL_MEMORY_THRESHOLD.key -> "4096"
       ) {
         val df = spark.sql(uniqueSql)
         val shjs = collect(df.queryExecution.executedPlan) { case j: ShuffledHashJoinExec => j }
@@ -1081,6 +1081,220 @@ class SpillableShuffledHashJoinSuite extends QueryTest
         left = scanL,
         right = scanR)
       assert(!shjWithInSub.supportCodegen)
+    }
+  }
+
+  test("LongHashedRelation fast-path: extreme Long keys, tiny initial page, dedup, and spill") {
+    import java.util.Properties
+
+    import org.apache.spark.{SparkEnv, TaskContext, TaskContextImpl}
+    import org.apache.spark.executor.TaskMetrics
+    import org.apache.spark.memory.TaskMemoryManager
+    import org.apache.spark.sql.catalyst.expressions.{
+      AttributeReference, BoundReference, GenericInternalRow, UnsafeProjection
+    }
+    import org.apache.spark.sql.catalyst.optimizer.BuildRight
+    import org.apache.spark.sql.catalyst.plans.{Inner, LeftSemi}
+    import org.apache.spark.sql.execution.metric.SQLMetrics
+    import org.apache.spark.sql.types.{LongType, StringType}
+    import org.apache.spark.unsafe.types.UTF8String
+
+    // 1. SQL end-to-end with extreme Long keys (MinValue, -1, 0, MaxValue, NULL) under
+    //    no-spill (LongHashedRelation), Grace spill, and SMJ fallback.
+    val extremeBuild = Seq(
+      (Some(Long.MinValue), 1, "a" * 128),
+      (Some(Long.MinValue), 2, "b" * 128),
+      (Some(-1L), 3, "c" * 128),
+      (Some(0L), 4, "d" * 128),
+      (Some(Long.MaxValue), 5, "e" * 128),
+      (None, 6, "f" * 128)
+    ) ++ (10L until 300L).map(i => (Some(i), i.toInt, "g" * 128))
+    val extremeProbe = Seq(
+      (Some(Long.MinValue), 10),
+      (Some(-1L), 20),
+      (Some(0L), 30),
+      (Some(Long.MaxValue), 40),
+      (None, 50),
+      (Some(999999L), 60)
+    ) ++ (10L until 300L).map(i => (Some(i), i.toInt))
+    extremeBuild.toDF("bk", "bv", "bpad").createOrReplaceTempView("lh_b")
+    extremeProbe.toDF("pk", "pv").createOrReplaceTempView("lh_p")
+
+    for (jt <- Seq("INNER", "LEFT OUTER", "LEFT SEMI", "LEFT ANTI")) {
+      val cols = if (jt.contains("SEMI") || jt.contains("ANTI")) "p.pk, p.pv"
+        else "p.pk, p.pv, b.bv, b.bpad"
+      val baseSql = s"SELECT $cols FROM lh_p p $jt JOIN lh_b b ON p.pk = b.bk"
+      val shjSql =
+        s"SELECT /*+ SHUFFLE_HASH(b) */ $cols FROM lh_p p $jt JOIN lh_b b ON p.pk = b.bk"
+      val expected = withSQLConf(
+        SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+        SQLConf.PREFER_SORTMERGEJOIN.key -> "true",
+        SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+        SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+        SQLConf.SHUFFLED_HASH_JOIN_SPILL_ENABLED.key -> "false"
+      ) {
+        spark.sql(baseSql).collect()
+      }
+      for ((memThresh, maxDepth) <- Seq(("0", "2"), ("4096", "2"), ("4096", "0"))) {
+        withSQLConf(
+          SQLConf.AUTO_BROADCASTJOIN_THRESHOLD.key -> "-1",
+          SQLConf.PREFER_SORTMERGEJOIN.key -> "false",
+          SQLConf.ADAPTIVE_EXECUTION_ENABLED.key -> "false",
+          SQLConf.WHOLESTAGE_CODEGEN_ENABLED.key -> "true",
+          SQLConf.SHUFFLE_PARTITIONS.key -> "1",
+          SQLConf.SHUFFLED_HASH_JOIN_SPILL_ENABLED.key -> "true",
+          SQLConf.SHUFFLED_HASH_JOIN_SPILL_NUM_PARTITIONS.key -> "4",
+          SQLConf.SHUFFLED_HASH_JOIN_SPILL_MAX_DEPTH.key -> maxDepth,
+          SQLConf.SHUFFLED_HASH_JOIN_SPILL_MEMORY_THRESHOLD.key -> memThresh
+        ) {
+          val df = spark.sql(shjSql)
+          checkAnswer(df, expected)
+          val shjs = collect(df.queryExecution.executedPlan) { case j: ShuffledHashJoinExec => j }
+          assert(shjs.size == 1)
+          if (memThresh == "0") {
+            assert(shjs.head.metrics("spilledBuckets").value == 0L)
+          } else if (maxDepth == "2") {
+            assert(shjs.head.metrics("spilledBuckets").value > 0L)
+          } else {
+            assert(shjs.head.metrics("smjFallbackBuckets").value > 0L)
+          }
+        }
+      }
+    }
+
+    // 2. Direct unit checks: LongHashedRelation creation, tiny initialPageSizeBytes clamp,
+    //    ignoresDuplicatedKey avoiding spurious spill, and SpilledLong(null, null) safety.
+    val tmm = new TaskMemoryManager(SparkEnv.get.memoryManager, 1001L)
+    val tc = new TaskContextImpl(
+      0, 0, 0, 0L, 0, 1, tmm, new Properties(), null, TaskMetrics.empty)
+    val kAttr = AttributeReference("k", LongType, nullable = false)()
+    val pAttr = AttributeReference("p", StringType, nullable = false)()
+    val keyRef = BoundReference(0, LongType, nullable = false)
+    val m = SQLMetrics.createMetric(sparkContext, "test")
+    val pad = UTF8String.fromString("z" * 128)
+    val prevTc = TaskContext.get()
+    TaskContext.setTaskContext(tc)
+    try {
+      // Tiny initialPageSizeBytes <= pageHeaderBytes must not fail with AssertionError.
+      for (tinyBytes <- Seq(8L, 16L, 24L)) {
+        val tinyMap = new LongToUnsafeRowMap(tmm, 16, false, tinyBytes)
+        try {
+          val proj = UnsafeProjection.create(
+            Array[org.apache.spark.sql.types.DataType](LongType, StringType))
+          val row = proj(new GenericInternalRow(Array[Any](42L, pad))).copy()
+          assert(tinyMap.tryAppend(42L, row, memoryThreshold = 0L))
+          val drained = scala.collection.mutable.ArrayBuffer.empty[Long]
+          tinyMap.drainValues(2)(r => drained += r.getLong(0))
+          assert(drained == Seq(42L))
+        } finally {
+          tinyMap.free()
+        }
+      }
+
+      // tryBuildInMemory returns LongHashedRelation for single LongType key when !allowsNullKey.
+      val exec = new SpillableShuffledHashJoinExecutor(
+        joinType = Inner,
+        buildSide = BuildRight,
+        buildBoundKeys = Seq(keyRef),
+        streamBoundKeys = Seq(keyRef),
+        buildOutput = Seq(kAttr, pAttr),
+        streamedOutput = Seq(kAttr, pAttr),
+        output = Seq(kAttr, pAttr, kAttr, pAttr),
+        condition = None,
+        streamedOnlyCondition = None,
+        restCondition = None,
+        allowsNullKey = false,
+        ignoresDuplicatedKey = false,
+        numPartitions = 4,
+        maxDepth = 1,
+        memoryThreshold = 0L,
+        smjInMemoryThreshold = 1024,
+        smjSpillThreshold = 1024,
+        buildTime = m,
+        buildDataSize = m,
+        numOutputRows = m,
+        spillSize = m,
+        spilledBuckets = m,
+        smjFallbackBuckets = m)
+      val res = exec.tryBuildInMemory(
+        Seq(new GenericInternalRow(Array[Any](7L, pad))).iterator)
+      assert(!res.isSpilled)
+      assert(res.hashedRelation.isInstanceOf[LongHashedRelation])
+      exec.closeRelation(res.hashedRelation)
+
+      // ignoresDuplicatedKey = true with 2000 identical keys under tight threshold must NOT spill.
+      val dedupExec = new SpillableShuffledHashJoinExecutor(
+        joinType = LeftSemi,
+        buildSide = BuildRight,
+        buildBoundKeys = Seq(keyRef),
+        streamBoundKeys = Seq(keyRef),
+        buildOutput = Seq(kAttr, pAttr),
+        streamedOutput = Seq(kAttr, pAttr),
+        output = Seq(kAttr, pAttr),
+        condition = None,
+        streamedOnlyCondition = None,
+        restCondition = None,
+        allowsNullKey = false,
+        ignoresDuplicatedKey = true,
+        numPartitions = 4,
+        maxDepth = 1,
+        memoryThreshold = 4096L,
+        smjInMemoryThreshold = 1024,
+        smjSpillThreshold = 1024,
+        buildTime = m,
+        buildDataSize = m,
+        numOutputRows = m,
+        spillSize = m,
+        spilledBuckets = m,
+        smjFallbackBuckets = m)
+      val dupRows = (0 until 2000).iterator.map(_ => new GenericInternalRow(Array[Any](1L, pad)))
+      val dedupRes = dedupExec.tryBuildInMemory(dupRows)
+      assert(!dedupRes.isSpilled)
+      assert(dedupRes.hashedRelation.isInstanceOf[LongHashedRelation])
+      dedupExec.closeRelation(dedupRes.hashedRelation)
+
+      // SpilledLong(null, null) through finishSpill must complete without NPE.
+      val outIter = exec.finishSpill(
+        SpillableBuildResult.SpilledLong(null, null),
+        Seq(new GenericInternalRow(Array[Any](9L, pad))).iterator,
+        Seq(new GenericInternalRow(Array[Any](9L, pad))).iterator,
+        depth = 0)
+      assert(outIter.map(_.copy()).toSeq.length == 1)
+
+      // Real OOM on page doubling must return false immediately (no O(N^2) exact-fit retry),
+      // leaving all previously inserted rows intact and drainable with zero memory leak.
+      val tightMm = new org.apache.spark.memory.TestMemoryManager(
+        new org.apache.spark.SparkConf())
+      tightMm.limit(128L * 1024)
+      val tightTmm = new TaskMemoryManager(tightMm, 1002L)
+      val oomMap = new LongToUnsafeRowMap(tightTmm, 16, false, 16L * 1024)
+      try {
+        val proj = UnsafeProjection.create(
+          Array[org.apache.spark.sql.types.DataType](LongType, StringType))
+        val insertedKeys = scala.collection.mutable.ArrayBuffer.empty[Long]
+        var k = 0L
+        var ok = true
+        while (ok && k < 5000L) {
+          val r = proj(new GenericInternalRow(Array[Any](k, pad))).copy()
+          ok = oomMap.tryAppend(k, r, memoryThreshold = 0L)
+          if (ok) insertedKeys += k
+          k += 1L
+        }
+        assert(!ok && insertedKeys.nonEmpty)
+        val drainedKeys = scala.collection.mutable.ArrayBuffer.empty[Long]
+        oomMap.drainValues(2)(r => drainedKeys += r.getLong(0))
+        assert(drainedKeys.sorted == insertedKeys)
+      } finally {
+        oomMap.free()
+        assert(tightTmm.cleanUpAllAllocatedMemory() == 0L)
+      }
+    } finally {
+      try {
+        tc.markTaskCompleted(None)
+        tmm.cleanUpAllAllocatedMemory()
+      } finally {
+        if (prevTc != null) TaskContext.setTaskContext(prevTc) else TaskContext.unset()
+      }
     }
   }
 }

@@ -19,6 +19,8 @@ package org.apache.spark.sql.execution.joins
 
 import java.io._
 
+import scala.util.control.NonFatal
+
 import com.esotericsoftware.kryo.{Kryo, KryoSerializable}
 import com.esotericsoftware.kryo.io.{Input, Output}
 
@@ -556,7 +558,8 @@ private[execution] final class LongToUnsafeRowMap private (
     val mm: TaskMemoryManager,
     capacity: Int,
     ignoresDuplicatedKey: Boolean,
-    allocateOnInit: Boolean)
+    allocateOnInit: Boolean,
+    initialPageSizeBytes: Long)
   extends MemoryConsumer(mm, LongToUnsafeRowMap.MIN_PAGE_SIZE_BYTES, mm.getTungstenMemoryMode)
   with Externalizable with KryoSerializable {
 
@@ -598,7 +601,24 @@ private[execution] final class LongToUnsafeRowMap private (
   private var numKeys = 0L
 
   def this(mm: TaskMemoryManager, capacity: Int, ignoresDuplicatedKey: Boolean = false) =
-    this(mm, capacity, ignoresDuplicatedKey, allocateOnInit = true)
+    this(
+      mm,
+      capacity,
+      ignoresDuplicatedKey,
+      allocateOnInit = true,
+      initialPageSizeBytes = LongToUnsafeRowMap.INITIAL_PAGE_SIZE_BYTES)
+
+  private[joins] def this(
+      mm: TaskMemoryManager,
+      capacity: Int,
+      ignoresDuplicatedKey: Boolean,
+      initialPageSizeBytes: Long) =
+    this(
+      mm,
+      capacity,
+      ignoresDuplicatedKey,
+      allocateOnInit = true,
+      initialPageSizeBytes = initialPageSizeBytes)
 
   // needed by serializer. `read()` allocates `array` and `page` with the serialized sizes,
   // so skip the allocations in `init()`.
@@ -613,7 +633,8 @@ private[execution] final class LongToUnsafeRowMap private (
         0),
       0,
       ignoresDuplicatedKey = false,
-      allocateOnInit = false)
+      allocateOnInit = false,
+      initialPageSizeBytes = LongToUnsafeRowMap.INITIAL_PAGE_SIZE_BYTES)
   }
 
   private def init(): Unit = {
@@ -621,11 +642,26 @@ private[execution] final class LongToUnsafeRowMap private (
       require(capacity < 512000000, "Cannot broadcast 512 million or more rows")
       var n = 1
       while (n < capacity) n *= 2
-      array = allocateArray(n * 2)
-      array.zeroOut()
-      mask = n * 2 - 2
-      page = allocatePage(LongToUnsafeRowMap.INITIAL_PAGE_SIZE_BYTES - pageHeaderBytes)
-      cursor = page.getBaseOffset
+      try {
+        array = allocateArray(n * 2)
+        array.zeroOut()
+        mask = n * 2 - 2
+        val clampedPageBytes = math.max(
+          LongToUnsafeRowMap.MIN_PAGE_SIZE_BYTES,
+          math.min(LongToUnsafeRowMap.INITIAL_PAGE_SIZE_BYTES, initialPageSizeBytes))
+        val usablePageBytes =
+          math.max(LongToUnsafeRowMap.MIN_PAGE_SIZE_BYTES, clampedPageBytes - pageHeaderBytes)
+        page = allocatePage(usablePageBytes)
+        cursor = page.getBaseOffset
+      } catch {
+        case t: Throwable =>
+          try {
+            free()
+          } catch {
+            case NonFatal(suppressed) => t.addSuppressed(suppressed)
+          }
+          throw t
+      }
     }
   }
 
@@ -778,6 +814,135 @@ private[execution] final class LongToUnsafeRowMap private (
   }
 
   /**
+   * Returns total number of rows appended to this map.
+   */
+  private[joins] def getNumValues: Long = numValues
+
+  /**
+   * Spill-safe append that checks `ignoresDuplicatedKey`, `memoryThreshold`, page/array capacity
+   * bounds, and memory allocation before mutating map entries. Returns `false` if the row could
+   * not be inserted within `memoryThreshold` (once at least one row is present) or available
+   * execution memory, leaving all previously inserted rows intact and drainable via `drainValues`.
+   */
+  private[joins] def tryAppend(key: Long, row: UnsafeRow, memoryThreshold: Long = 0L): Boolean = {
+    assert(!isDense, "Cannot append to a dense LongToUnsafeRowMap")
+    var pos = findKeyPosition(key)
+    val isNewKey = array.get(pos + 1) == 0
+    if (!isNewKey && ignoresDuplicatedKey) {
+      return true
+    }
+
+    val sizeInBytes = row.getSizeInBytes
+    if (sizeInBytes >= (1 << SIZE_BITS)) {
+      throw QueryExecutionErrors.rowLargerThan256MUnsupportedError()
+    }
+
+    if (memoryThreshold > 0 && numValues > 0 && getTotalMemoryConsumption >= memoryThreshold) {
+      return false
+    }
+
+    // Check arithmetic caps before any allocation/rehash.
+    val usedBytes = cursor - page.getBaseOffset
+    val neededNumWords = (usedBytes + 8L + sizeInBytes + 7L) / 8L
+    if (neededNumWords > (1L << 30)) {
+      return false
+    }
+    val needsArrayGrow = isNewKey && (numKeys + 1) * 4 > array.size()
+    if (needsArrayGrow && array.size() >= (1 << 30)) {
+      if ((numKeys + 1) > array.size() / 2 * 0.75) {
+        return false
+      }
+    }
+    if (needsArrayGrow && memoryThreshold > 0 && numValues > 0 &&
+        array.size() * 2L * 8L + page.size() > memoryThreshold) {
+      return false
+    }
+
+    if (needsArrayGrow && array.size() < (1 << 30)) {
+      try {
+        growArray()
+      } catch {
+        case e: SparkOutOfMemoryError if e.getCondition == "UNABLE_TO_ACQUIRE_MEMORY" =>
+          return false
+      }
+      pos = findKeyPosition(key)
+    }
+
+    if (!tryGrow(sizeInBytes, memoryThreshold)) {
+      return false
+    }
+
+    if (key < minKey) {
+      minKey = key
+    }
+    if (key > maxKey) {
+      maxKey = key
+    }
+
+    val offset = cursor
+    Platform.copyMemory(row.getBaseObject, row.getBaseOffset, page.getBaseObject, cursor,
+      sizeInBytes)
+    cursor += sizeInBytes
+    Platform.putLong(page.getBaseObject, cursor, 0)
+    cursor += 8
+    numValues += 1
+    updateIndex(key, pos, toAddress(offset - page.getBaseOffset, sizeInBytes))
+    true
+  }
+
+  /**
+   * Drains all inserted rows from a sparse map (before `optimize()`). The yielded `UnsafeRow`
+   * instance is reused across calls and points into `page`, so `consume` must serialize or copy
+   * it synchronously before returning.
+   */
+  private[joins] def drainValues(numFields: Int)(consume: UnsafeRow => Unit): Unit = {
+    assert(!isDense, "drainValues is only supported on sparse LongToUnsafeRowMap")
+    val valRow = new UnsafeRow(numFields)
+    var i = 0
+    while (i < array.size()) {
+      var addr = array.get(i + 1)
+      while (addr != 0) {
+        val offset = toOffset(addr)
+        val size = toSize(addr)
+        valRow.pointTo(page.getBaseObject, page.getBaseOffset + offset, size)
+        addr = Platform.getLong(page.getBaseObject, page.getBaseOffset + offset + size)
+        consume(valRow)
+      }
+      i += 2
+    }
+  }
+
+  private def tryGrow(inputRowSize: Int, memoryThreshold: Long): Boolean = {
+    val usedBytes = cursor - page.getBaseOffset
+    val neededNumWords = (usedBytes + 8L + inputRowSize + 7L) / 8L
+    if (neededNumWords > page.size() / 8L) {
+      if (neededNumWords > (1L << 30)) {
+        return false
+      }
+      val doubledNumWords = ((page.size() + pageHeaderBytes) * 2 - pageHeaderBytes) / 8L
+      val newNumWords = math.max(neededNumWords, math.min(doubledNumWords, 1L << 30))
+      if (memoryThreshold > 0 && numValues > 0 &&
+          array.size() * 8L + newNumWords * 8L > memoryThreshold) {
+        return false
+      }
+      val newPage = try {
+        allocatePage(newNumWords * 8L)
+      } catch {
+        case e: SparkOutOfMemoryError if e.getCondition == "UNABLE_TO_ACQUIRE_MEMORY" =>
+          // Spill immediately on doubling OOM rather than retrying exact-fit page sizes,
+          // which would otherwise degrade into O(N^2) full-page copies per row.
+          return false
+      }
+      Platform.copyMemory(page.getBaseObject, page.getBaseOffset, newPage.getBaseObject,
+        newPage.getBaseOffset, usedBytes)
+      freePage(page)
+      page = newPage
+      cursor = page.getBaseOffset + usedBytes
+    }
+    true
+  }
+
+  /**
    * Appends the key and row into this map.
    */
   def append(key: Long, row: UnsafeRow): Unit = {
@@ -876,9 +1041,12 @@ private[execution] final class LongToUnsafeRowMap private (
   private def growArray(): Unit = {
     var old_array = array
     val n = Math.toIntExact(array.size())
+    // Allocate and zero out the new array before mutating `array`/`mask`/`numKeys` so an OOM
+    // leaves the existing map completely intact and drainable.
+    val newArray = allocateArray(n * 2L)
+    newArray.zeroOut()
     numKeys = 0
-    array = allocateArray(n * 2)
-    array.zeroOut()
+    array = newArray
     mask = n * 2 - 2
     var i = 0
     while (i < old_array.size()) {
@@ -895,11 +1063,21 @@ private[execution] final class LongToUnsafeRowMap private (
   /**
    * Try to turn the map into dense mode, which is faster to probe.
    */
-  def optimize(): Unit = {
+  def optimize(): Unit = optimize(Long.MaxValue)
+
+  private[joins] def optimize(maxMemoryBytes: Long): Unit = {
+    if (numValues == 0) {
+      return
+    }
     val range = maxKey - minKey
     // Convert to dense mode if it does not require more memory or could fit within L1 cache
     // SPARK-16740: Make sure range doesn't overflow if minKey has a large negative value
     if (range >= 0 && (range < array.size() || range < 1024)) {
+      val denseBytes = (range + 1L) * 8L
+      if (maxMemoryBytes < Long.MaxValue &&
+          getTotalMemoryConsumption + denseBytes > maxMemoryBytes) {
+        return
+      }
       val denseArray = try {
         allocateArray((range + 1).toInt)
       } catch {
